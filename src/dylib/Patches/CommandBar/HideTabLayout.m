@@ -1,12 +1,19 @@
 #import "Patches/CommandBar/HideTab.h"
 
-static char DPFrozenKey, DPFrozenSizeKey;
+static char DPFrozenKey, DPFrozenSizeKey, DPFrozenCountKey;
+static _Thread_local BOOL DPInTransition;
 
 static NSCollectionViewLayoutAttributes *DPLayout_item(NSCollectionViewLayout *self, SEL _cmd, NSIndexPath *path);
 
 NSRect DPDiaRowFrame(NSCollectionViewLayout *layout, NSIndexPath *path) {
     SEL sel = @selector(layoutAttributesForItemAtIndexPath:);
     return ((NSCollectionViewLayoutAttributes * (*)(id, SEL, NSIndexPath *)) DPOriginalIMP(layout, sel, (IMP)DPLayout_item))(layout, sel, path).frame;
+}
+
+static NSInteger DPItemCount(NSCollectionView *list) {
+    NSInteger count = 0;
+    for (NSInteger section = 0; section < list.numberOfSections; section++) count += [list numberOfItemsInSection:section];
+    return count;
 }
 
 void DPFreezeLists(NSWindow *window) {
@@ -17,27 +24,37 @@ void DPFreezeLists(NSWindow *window) {
             for (NSInteger item = 0; item < [list numberOfItemsInSection:section]; item++) {
                 NSIndexPath *path = [NSIndexPath indexPathForItem:item inSection:section];
                 NSString *name = DPRowName(list, path);
-                NSRect frame = DPDiaRowFrame(list.collectionViewLayout, path);  // As shown, closed up around parked rows.
+                NSRect frame = DPDiaRowFrame(list.collectionViewLayout, path);
                 if (name && !DPIsLeftOutRow(list, path)) frames[name] = [NSValue valueWithRect:NSOffsetRect(frame, 0, -DPClosedUp(list.collectionViewLayout, frame))];
             }
         DPSet(list, &DPFrozenSizeKey, [NSValue valueWithSize:list.collectionViewLayout.collectionViewContentSize]);
+        DPSet(list, &DPFrozenCountKey, @(DPItemCount(list)));
         DPSet(list, &DPFrozenKey, frames);
     }
 }
 
+// A row added is what the frozen frames hold the list for; a row taken away leaves them describing rows that are no longer there.
 static NSDictionary<NSString *, NSValue *> *DPFrozen(NSCollectionView *list) {
     NSDictionary *frames = DPGet(list, &DPFrozenKey);
-    if (frames && !DPHidingATab(list.window)) DPSet(list, &DPFrozenKey, frames = nil);
+    if (!frames) return nil;
+    NSInteger count = DPItemCount(list), before = [DPGet(list, &DPFrozenCountKey) integerValue];
+    if (count != before) DPSet(list, &DPFrozenCountKey, @(count));
+    if (count < before || !DPHidingATab(list.window)) DPSet(list, &DPFrozenKey, frames = nil);
     return frames;
 }
 
-// The tab bar too, which a tab shown again isn't put back in until it lays out.
 void DPRelayoutLists(void) {
-    for (NSCollectionView *list in DPFindViews(DPDiaTabListCollection)) {
-        DPFrozen(list);
-        [list.collectionViewLayout invalidateLayout];
-    }
-    for (NSView *strip in DPFindViews(DPDiaTabStripTabs)) strip.needsLayout = YES;
+    Class listCls = objc_getClass(DPDiaTabListCollection), stripCls = objc_getClass(DPDiaTabStripTabs);
+    for (NSWindow *window in NSApp.windows)
+        DPFindView(window.contentView, ^BOOL(NSView *view) {
+            if (listCls && [view isKindOfClass:listCls]) {
+                DPFrozen((NSCollectionView *)view);
+                [((NSCollectionView *)view).collectionViewLayout invalidateLayout];
+            } else if (stripCls && [view isKindOfClass:stripCls]) {
+                view.needsLayout = YES;
+            }
+            return NO;
+        });
 }
 
 static NSCollectionViewLayoutAttributes *DPFrozenAttributes(NSCollectionViewLayout *layout, NSCollectionViewLayoutAttributes *attributes) {
@@ -64,8 +81,6 @@ static NSArray *DPLayout_elements(NSCollectionViewLayout *self, SEL _cmd, NSRect
         return shown;
     }
     NSMutableArray *kept = [NSMutableArray array];
-    // Where Dia has a row now may be a few rows from where it's kept. A row left out isn't listed, or its view would
-    // still take the pointer.
     for (NSCollectionViewLayoutAttributes *each in DPCallOriginal(DPLayout_elements, self, NSInsetRect(rect, 0, -600))) {
         NSCollectionViewLayoutAttributes *frozen = DPFrozenAttributes(self, each);
         if (!frozen.hidden && NSIntersectsRect(frozen.frame, rect)) [kept addObject:frozen];
@@ -73,23 +88,33 @@ static NSArray *DPLayout_elements(NSCollectionViewLayout *self, SEL _cmd, NSRect
     return kept;
 }
 
+// Dia builds a row's appearing and disappearing attributes from its item attributes, so those are left for the one shift made on the way out.
 static NSCollectionViewLayoutAttributes *DPLayout_item(NSCollectionViewLayout *self, SEL _cmd, NSIndexPath *path) {
-    return DPFrozenAttributes(self, DPCallOriginal(DPLayout_item, self, path));
+    NSCollectionViewLayoutAttributes *attributes = DPCallOriginal(DPLayout_item, self, path);
+    return DPInTransition ? attributes : DPFrozenAttributes(self, attributes);
 }
 
-// Where a row slides in from or out to as the list changes, which would show a hidden row, or slide a kept one.
+static void DPEndTransition(BOOL *outer) { DPInTransition = *outer; }
+
+#define DPDuringTransition(hook, self, path)                                                    \
+    ({                                                                                          \
+        BOOL dp_outer __attribute__((cleanup(DPEndTransition))) = DPInTransition;               \
+        DPInTransition = YES;                                                                   \
+        DPCallOriginal(hook, self, path);                                                       \
+    })
+
 static NSCollectionViewLayoutAttributes *DPLayout_appearing(NSCollectionViewLayout *self, SEL _cmd, NSIndexPath *path) {
-    return DPFrozenAttributes(self, DPCallOriginal(DPLayout_appearing, self, path));
+    return DPFrozenAttributes(self, DPDuringTransition(DPLayout_appearing, self, path));
 }
 
 static NSCollectionViewLayoutAttributes *DPLayout_disappearing(NSCollectionViewLayout *self, SEL _cmd, NSIndexPath *path) {
-    return DPFrozenAttributes(self, DPCallOriginal(DPLayout_disappearing, self, path));
+    return DPFrozenAttributes(self, DPDuringTransition(DPLayout_disappearing, self, path));
 }
 
 static NSSize DPLayout_size(NSCollectionViewLayout *self, SEL _cmd) {
     NSSize size = DPCallOriginal(DPLayout_size, self);
     if (DPFrozen(self.collectionView)) return [DPGet(self.collectionView, &DPFrozenSizeKey) sizeValue];
-    return NSMakeSize(size.width, size.height - DPParkedHeight(self));
+    return NSMakeSize(size.width, MAX(0, size.height - DPParkedHeight(self)));
 }
 
 void DPInstallFrozenLists(void) {

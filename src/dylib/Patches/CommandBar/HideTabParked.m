@@ -1,11 +1,14 @@
 #import "Patches/CommandBar/HideTab.h"
 
-static char DPParkedRowsKey;
+static char DPParkedRowsKey, DPClosedKey;
 
-// A list that isn't held still, such as one made as the tab layout changes, closes up around every hidden tab's row.
 BOOL DPIsLeftOutRow(NSCollectionView *list, NSIndexPath *path) { return DPHidesTab(DPTabIn(DPRowName(list, path))); }
 
 CGFloat DPClosedUp(NSCollectionViewLayout *layout, NSRect frame) {
+    if (!DPHiding()) {
+        if (DPGet(layout, &DPParkedRowsKey)) DPSet(layout, &DPParkedRowsKey, nil);
+        return 0;
+    }
     CGFloat up = 0;
     for (NSValue *row in DPGet(layout, &DPParkedRowsKey))
         if (NSMinY(row.rectValue) < NSMinY(frame)) up += NSHeight(row.rectValue);
@@ -15,7 +18,11 @@ CGFloat DPClosedUp(NSCollectionViewLayout *layout, NSRect frame) {
 CGFloat DPParkedHeight(NSCollectionViewLayout *layout) { return DPClosedUp(layout, NSMakeRect(0, CGFLOAT_MAX, 0, 0)); }
 
 NSCollectionViewLayoutAttributes *DPClosedAttributes(NSCollectionViewLayout *layout, NSCollectionViewLayoutAttributes *attributes) {
-    if (!attributes || !DPGet(layout, &DPParkedRowsKey)) return attributes;
+    if (!attributes || DPGet(attributes, &DPClosedKey) || !DPGet(layout, &DPParkedRowsKey)) return attributes;
+    if (!DPHiding()) {
+        DPSet(layout, &DPParkedRowsKey, nil);
+        return attributes;
+    }
     attributes = [attributes copy];
     NSRect frame = attributes.frame;
     if (attributes.representedElementCategory == NSCollectionElementCategoryItem && DPIsLeftOutRow(layout.collectionView, attributes.indexPath)) {
@@ -25,6 +32,7 @@ NSCollectionViewLayoutAttributes *DPClosedAttributes(NSCollectionViewLayout *lay
     } else {
         attributes.frame = NSOffsetRect(frame, 0, -DPClosedUp(layout, frame));
     }
+    DPSet(attributes, &DPClosedKey, @YES);
     return attributes;
 }
 

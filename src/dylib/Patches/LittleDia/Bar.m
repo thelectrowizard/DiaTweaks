@@ -8,7 +8,8 @@
 @property (nonatomic) NSButton *profiles;
 @property (nonatomic) NSView *address;
 @property (nonatomic) NSView *divider;
-@property (nonatomic, copy) NSString *profile;  // The one the Open button was last named for.
+@property (nonatomic, weak) NSView *downloads;
+@property (nonatomic, copy) NSString *profile;
 @property (nonatomic) NSTimer *timer;
 @end
 
@@ -40,16 +41,32 @@ static NSColor *DPPageColor(id page) {
     return nil;
 }
 
-static char DPColorKey;
+static char DPColorKey, DPColorURLKey;
+static NSMapTable<NSView *, id> *DPColorPages;
 
 void DPMatchPage(NSView *row, id page) {
-    NSColor *color = DPPageColor(page);
-    if ([DPGet(row, &DPColorKey) isEqual:color] || (!color && !DPGet(row, &DPColorKey))) return;
+    if (!row) return;
+    NSString *url = [page respondsToSelector:@selector(url)] ? [((id (*)(id, SEL))objc_msgSend)(page, @selector(url)) description] : nil;
+    if (page && url.length && [DPColorPages objectForKey:row] == page && [url isEqualToString:DPGet(row, &DPColorURLKey)]) return;
+    if (!page) {
+        [DPColorPages removeObjectForKey:row];
+        DPSet(row, &DPColorURLKey, nil);
+    } else {
+        if (!DPColorPages) DPColorPages = [NSMapTable weakToWeakObjectsMapTable];
+        [DPColorPages setObject:page forKey:row];
+        DPSet(row, &DPColorURLKey, url);
+    }
+    NSColor *color = page ? DPPageColor(page) : nil, *current = DPGet(row, &DPColorKey);
+    if ([current isEqual:color] || (!color && !current)) return;
     DPSet(row, &DPColorKey, color);
     row.wantsLayer = YES;
-    row.layer.backgroundColor = color.CGColor;
+    DPWithoutAnimation(^{ row.layer.backgroundColor = color.CGColor; });
+    if (!color) {
+        row.appearance = nil;
+        return;
+    }
     CGFloat luminance = 0.2126 * color.redComponent + 0.7152 * color.greenComponent + 0.0722 * color.blueComponent;
-    row.appearance = !color ? nil : [NSAppearance appearanceNamed:luminance > 0.55 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+    row.appearance = [NSAppearance appearanceNamed:luminance > 0.55 ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
 }
 
 @interface DPBarButton : NSButton
@@ -90,7 +107,8 @@ void DPMatchPage(NSView *row, id page) {
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 
 - (void)updateTint {
-    self.contentTintColor = !self.enabled ? NSColor.tertiaryLabelColor : self.hovered || self.pill ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    if (!self.enabled) self.contentTintColor = NSColor.tertiaryLabelColor;
+    else self.contentTintColor = self.hovered || self.pill ? NSColor.labelColor : NSColor.secondaryLabelColor;
     // labelColor with alpha freezes the appearance it was made in, so it is resolved per appearance.
     CGFloat alpha = self.hovered ? 1 : 0.85;
     self.pillIcon.contentTintColor = self.pillLabel.textColor = [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
@@ -126,7 +144,10 @@ void DPMatchPage(NSView *row, id page) {
 
 - (void)layout {
     [super layout];
-    if (!self.outerCorner) return;
+    if (!self.outerCorner) {
+        if (self.layer.mask) self.layer.mask = nil;
+        return;
+    }
     CGFloat small = self.layer.cornerRadius, big = MIN(self.outerCorner, NSHeight(self.bounds) / 2);
     CGFloat left = self.outerCornerOnRight ? small : big, right = self.outerCornerOnRight ? big : small;
     NSRect r = self.bounds;
@@ -138,14 +159,19 @@ void DPMatchPage(NSView *row, id page) {
     CGPathAddArcToPoint(path, NULL, NSMaxX(r), bottom, NSMinX(r), bottom, small);
     CGPathAddArcToPoint(path, NULL, NSMinX(r), bottom, NSMinX(r), top, small);
     CGPathCloseSubpath(path);
-    CAShapeLayer *mask = [CAShapeLayer layer];
-    mask.path = path;
+    CAShapeLayer *mask = [self.layer.mask isKindOfClass:CAShapeLayer.class] ? (CAShapeLayer *)self.layer.mask : [CAShapeLayer layer];
+    DPWithoutAnimation(^{
+        mask.frame = self.bounds;
+        if (!mask.path || !CGPathEqualToPath(mask.path, path)) mask.path = path;
+        if (self.layer.mask != mask) self.layer.mask = mask;
+    });
     CGPathRelease(path);
-    self.layer.mask = mask;
 }
 
 - (void)drawRect:(NSRect)rect {
-    CGFloat fill = self.pill ? (self.hovered ? 0.12 : 0.08) : (self.hovered && self.enabled ? 0.08 : 0);
+    CGFloat fill = 0;
+    if (self.pill) fill = self.hovered ? 0.12 : 0.08;
+    else if (self.hovered && self.enabled) fill = 0.08;
     self.layer.backgroundColor = fill ? [NSColor.labelColor colorWithAlphaComponent:fill].CGColor : nil;
     [super drawRect:rect];
 }
@@ -198,7 +224,7 @@ static void DPShowProfiles(NSButton *button) {
             });
         });
         item.image = DPLittleDiaProfileImage(name);
-        if (@available(macOS 27, *)) [item setValue:@1 forKey:@"preferredImageVisibility"];  // 1: .visible
+        if (@available(macOS 27, *)) DPSetValueForKey(item, @"preferredImageVisibility", @1);  // 1: .visible
         [menu addItem:item];
     }];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(button.bounds) + 4) inView:button];
@@ -218,20 +244,18 @@ static NSButton *DPMakeProfilesButton(void) {
 - (void)dealloc { [_timer invalidate]; }
 @end
 
-static char DPBarKey;
-static char DPHiddenByUsKey;
+static char DPBarKey, DPHiddenByUsKey, DPDiaOriginKey, DPDiaSizeKey;
 static const CGFloat DPAddressHeight = 30;
 
 // The page has no change notifications that reach here, so the bar looks at it a few times a second.
 static void DPUpdateButtons(DPLittleBar *bar) {
     id page = DPLittleDiaPage(bar.title.window);
     BOOL (*flag)(id, SEL) = (void *)objc_msgSend;
-    bar.leading[1].enabled = page && flag(page, @selector(canGoBack));
-    bar.leading[2].enabled = page && flag(page, @selector(canGoForward));
+    bar.leading[1].enabled = page && [page respondsToSelector:@selector(canGoBack)] && flag(page, @selector(canGoBack));
+    bar.leading[2].enabled = page && [page respondsToSelector:@selector(canGoForward)] && flag(page, @selector(canGoForward));
     bar.leading[3].enabled = page != nil;
 }
 
-// The tab goes to the profile the window is in, so with several profiles the button says which. YES if its width changed.
 static BOOL DPNameOpenButton(DPLittleBar *bar) {
     NSString *profile = DPLittleDiaProfileName(bar.title.window);
     if (!profile.length || [profile isEqual:bar.profile]) return NO;
@@ -244,6 +268,28 @@ static BOOL DPNameOpenButton(DPLittleBar *bar) {
     open.toolTip = [NSString stringWithFormat:@"Open this page in a tab in %@ (⌘O)", profile];
     [open invalidateIntrinsicContentSize];
     return YES;
+}
+
+static void DPRemoveBar(NSView *title) {
+    DPLittleBar *bar = DPGet(title, &DPBarKey);
+    if (!bar) return;
+    DPSet(title, &DPBarKey, nil);
+    [bar.timer invalidate];
+    for (NSView *view in [bar.leading arrayByAddingObjectsFromArray:@[ bar.open, bar.profiles ]]) [view removeFromSuperview];
+    [bar.address removeFromSuperview];
+    [bar.divider removeFromSuperview];
+    title.alphaValue = 1;
+    DPMatchPage(title.superview, nil);
+    for (NSView *view in title.superview.subviews)
+        if ([DPGet(view, &DPHiddenByUsKey) boolValue]) {
+            view.hidden = NO;
+            DPSet(view, &DPHiddenByUsKey, nil);
+        }
+    NSValue *origin = DPGet(title, &DPDiaOriginKey), *size = DPGet(title, &DPDiaSizeKey);
+    DPSet(title, &DPDiaOriginKey, nil);
+    DPSet(title, &DPDiaSizeKey, nil);
+    if (origin) [title setFrameOrigin:origin.pointValue];
+    if (size) [title setFrameSize:size.sizeValue];
 }
 
 static DPLittleBar *DPMakeBar(NSView *title) {
@@ -265,14 +311,27 @@ static DPLittleBar *DPMakeBar(NSView *title) {
     bar.address = DPMakeAddressView(title);
     bar.divider = DPMakeDivider();
     __weak DPLittleBar *weakBar = bar;
-    bar.timer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
-        if (!weakBar.title.window) return;
-        DPUpdateButtons(weakBar);
-        if (DPNameOpenButton(weakBar)) DPRelayoutLittleDiaBars();
-        DPRefreshAddressView(weakBar.address);
-        DPMatchPage(weakBar.title.superview, DPLittleDiaPage(weakBar.title.window));
+    bar.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+        DPLittleBar *live = weakBar;
+        if (!live.title) return [timer invalidate];
+        if (!DPLittleDia.on) return DPRemoveBar(live.title);
+        if (!live.title.window) return;
+        DPUpdateButtons(live);
+        if (DPNameOpenButton(live)) DPRelayoutLittleDiaBars();
+        DPRefreshAddressView(live.address);
+        DPMatchPage(live.title.superview, DPLittleDiaPage(live.title.window));
     }];
     return bar;
+}
+
+// Newer Dia shows and hides its Downloads button inside a stack, so hide the row's view that holds it.
+static NSView *DPDownloadsHolder(DPLittleBar *bar, NSView *row) {
+    if (bar.downloads.superview == row) return bar.downloads;
+    NSArray<NSView *> *ours = [@[ bar.open, bar.profiles, bar.address, bar.divider, bar.title ] arrayByAddingObjectsFromArray:bar.leading];
+    for (NSView *view in row.subviews)
+        if (!view.hidden && ![ours containsObject:view] && DPFindView(view, ^BOOL(NSView *each) { return DPHasLabel(each, @"Downloads"); }))
+            return bar.downloads = view;
+    return nil;
 }
 
 static void DPPlaceBar(DPLittleBar *bar) {
@@ -290,55 +349,42 @@ static void DPPlaceBar(DPLittleBar *bar) {
     bar.open.frame = NSMakeRect(NSWidth(row.bounds) - gap - chevron - open.width, top, open.width, open.height);
     bar.profiles.frame = NSMakeRect(NSMaxX(bar.open.frame) + DPGap, top, DPChevron, open.height);
     CGFloat corner = [row.window respondsToSelector:@selector(_cornerRadius)] ? ((CGFloat (*)(id, SEL))objc_msgSend)(row.window, @selector(_cornerRadius)) : 16;
+    DPBarButton *openButton = (DPBarButton *)bar.open;
+    if (!bar.profiles.hidden && openButton.outerCorner > 0) {
+        openButton.outerCorner = 0;
+        openButton.needsLayout = YES;
+    }
     for (DPBarButton *button in @[ bar.leading.firstObject, bar.profiles.hidden ? bar.open : bar.profiles ]) {
         NSRect inWindow = [row convertRect:button.frame toView:nil];
-        button.outerCornerOnRight = button != bar.leading.firstObject;
-        CGFloat side = button.outerCornerOnRight ? NSWidth(row.window.frame) - NSMaxX(inWindow) : NSMinX(inWindow);
-        button.outerCorner = MAX(button.layer.cornerRadius, corner - MAX(side, NSHeight(row.window.frame) - NSMaxY(inWindow)));
-        button.needsLayout = YES;
+        BOOL onRight = button != bar.leading.firstObject;
+        CGFloat side = onRight ? NSWidth(row.window.frame) - NSMaxX(inWindow) : NSMinX(inWindow);
+        CGFloat outer = MAX(button.layer.cornerRadius, corner - MAX(side, NSHeight(row.window.frame) - NSMaxY(inWindow)));
+        if (button.outerCornerOnRight != onRight || fabs(button.outerCorner - outer) > 0.01) {
+            button.outerCornerOnRight = onRight;
+            button.outerCorner = outer;
+            button.needsLayout = YES;
+        }
     }
     // Dia's address stays, unseen, so its frame keeps telling this layout where the address belongs.
-    title.alphaValue = 0;
+    if (title.alphaValue != 0) title.alphaValue = 0;
     if (bar.address.superview != row) [row addSubview:bar.address positioned:NSWindowAbove relativeTo:title];
     bar.address.frame = NSMakeRect(NSMinX(title.frame), round(mid - DPAddressHeight / 2), NSWidth(title.frame), DPAddressHeight);
     CGFloat hairline = 1 / MAX(1, row.window.backingScaleFactor);
     if (bar.divider.superview != row) [row addSubview:bar.divider];
     bar.divider.frame = NSMakeRect(0, row.isFlipped ? NSHeight(row.bounds) - hairline : 0, NSWidth(row.bounds), hairline);
-    // Newer Dia shows and hides its Downloads button inside a stack, so hide the row's view that holds it.
-    for (NSView *view in row.subviews)
-        if (!view.hidden && DPFindView(view, ^BOOL(NSView *each) { return DPHasLabel(each, @"Downloads"); })) {
-            view.hidden = YES;
-            DPSet(view, &DPHiddenByUsKey, @YES);
-        }
+    NSView *downloads = DPDownloadsHolder(bar, row);
+    if (downloads && !downloads.hidden) {
+        downloads.hidden = YES;
+        DPSet(downloads, &DPHiddenByUsKey, @YES);
+    }
     DPUpdateButtons(bar);
 }
-
-static void DPRemoveBar(NSView *title) {
-    DPLittleBar *bar = DPGet(title, &DPBarKey);
-    if (!bar) return;
-    DPSet(title, &DPBarKey, nil);
-    [bar.timer invalidate];
-    for (NSView *view in [bar.leading arrayByAddingObjectsFromArray:@[ bar.open, bar.profiles ]]) [view removeFromSuperview];
-    [bar.address removeFromSuperview];
-    [bar.divider removeFromSuperview];
-    title.alphaValue = 1;
-    DPMatchPage(title.superview, nil);
-    for (NSView *view in title.superview.subviews)
-        if ([DPGet(view, &DPHiddenByUsKey) boolValue]) {
-            view.hidden = NO;
-            DPSet(view, &DPHiddenByUsKey, nil);
-        }
-}
-
-static char DPDiaOriginKey, DPDiaSizeKey;
 
 static BOOL DPInPopupBar(NSView *view) {
     for (NSView *each = view.superview; each; each = each.superview)
         if (DPIsKind(each, DPDiaPopupBar)) return YES;
     return NO;
 }
-
-static BOOL DPShowsBar(NSView *title) { return DPLittleDia.on && DPInPopupBar(title) && DPIsLittleDiaWindow(title.window); }
 
 static NSRect DPTitleFrame(NSView *title, DPLittleBar *bar) {
     NSRect bounds = title.superview.bounds;
@@ -355,34 +401,42 @@ static DPLittleBar *DPBarFor(NSView *title) {
     return bar;
 }
 
+static DPLittleBar *DPActiveBar(NSView *title) {
+    if (DPLittleDia.on && DPIsLittleDiaWindow(title.window)) return DPBarFor(title);
+    DPRemoveBar(title);
+    return nil;
+}
+
+// Dia's own address title shares this class, so anything that isn't, or won't be, a Little Dia bar passes straight through.
+static BOOL DPTitlePassesThrough(NSView *title) {
+    BOOL wanted = DPLittleDia.on && DPIsLittleDiaWindow(title.window);
+    return (!wanted && !DPGet(title, &DPBarKey)) || !DPInPopupBar(title);
+}
+
 static void DPTitle_setFrameOrigin(NSView *self, SEL _cmd, NSPoint origin) {
-    if (!DPInPopupBar(self)) return DPCallOriginal(DPTitle_setFrameOrigin, self, origin);
+    if (DPTitlePassesThrough(self)) return DPCallOriginal(DPTitle_setFrameOrigin, self, origin);
     DPSet(self, &DPDiaOriginKey, [NSValue valueWithPoint:origin]);
-    if (!DPShowsBar(self)) {
-        DPRemoveBar(self);
-        return DPCallOriginal(DPTitle_setFrameOrigin, self, origin);
-    }
-    DPLittleBar *bar = DPBarFor(self);
+    DPLittleBar *bar = DPActiveBar(self);
+    if (!bar) return DPCallOriginal(DPTitle_setFrameOrigin, self, origin);
     DPCallOriginal(DPTitle_setFrameOrigin, self, DPTitleFrame(self, bar).origin);
     DPPlaceBar(bar);
 }
 
 static void DPTitle_setFrameSize(NSView *self, SEL _cmd, NSSize size) {
-    if (!DPInPopupBar(self)) return DPCallOriginal(DPTitle_setFrameSize, self, size);
+    if (DPTitlePassesThrough(self)) return DPCallOriginal(DPTitle_setFrameSize, self, size);
     DPSet(self, &DPDiaSizeKey, [NSValue valueWithSize:size]);
     if (!DPGet(self, &DPDiaOriginKey)) DPSet(self, &DPDiaOriginKey, [NSValue valueWithPoint:self.frame.origin]);
-    if (!DPShowsBar(self)) {
-        DPRemoveBar(self);
-        return DPCallOriginal(DPTitle_setFrameSize, self, size);
-    }
-    DPLittleBar *bar = DPBarFor(self);
+    DPLittleBar *bar = DPActiveBar(self);
+    if (!bar) return DPCallOriginal(DPTitle_setFrameSize, self, size);
     DPCallOriginal(DPTitle_setFrameSize, self, DPTitleFrame(self, bar).size);
     DPPlaceBar(bar);
 }
 
 void DPRelayoutLittleDiaBars(void) {
+    Class titleClass = objc_getClass(DPDiaPopupTitle);
+    if (!titleClass) return;
     for (NSView *bar in DPFindViews(DPDiaPopupBar)) {
-        NSView *title = DPFindView(bar, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaPopupTitle); });
+        NSView *title = DPFindView(bar, ^BOOL(NSView *view) { return [view isKindOfClass:titleClass]; });
         if (!title) continue;
         NSValue *origin = DPGet(title, &DPDiaOriginKey), *size = DPGet(title, &DPDiaSizeKey);
         [title setFrameOrigin:origin ? origin.pointValue : title.frame.origin];

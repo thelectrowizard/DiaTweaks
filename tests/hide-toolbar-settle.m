@@ -1,8 +1,10 @@
+#import <unistd.h>
 #import "Test/Test.m"
 #import "Patches/HideToolbar/HideToolbar.h"
 
-// Stand-ins for what the toolbar asks of the other tweaks.
 BOOL DPBesideSidebar(NSView *container) { return NO; }
+DPPatch DPHidePeekURLBar;
+BOOL DPPaneInPeek(NSView *pane) { return NO; }
 BOOL DPLittleDiaIsOver(NSWindow *window) { return NO; }
 void DPRepaintTabs(NSWindow *window) {}
 void DPOnLaunch(void (^block)(void)) {}
@@ -10,6 +12,9 @@ void DPApplyHides(DPPatch *patch) {}
 NSString *DPVerifyHides(DPPatch *patch) { return nil; }
 void DPInstallHides(void) {}
 NSInteger DPSafeMode;
+BOOL DPPaused, DPPausedAtLaunch;
+BOOL DPPauseSaved(void) { return NO; }
+BOOL DPLocalSafeModeOff(void) { return NO; }
 
 static NSView *gPane;
 static BOOL gStalledAtTheEnd, gStalledFading;
@@ -17,7 +22,6 @@ static BOOL gStalledAtTheEnd, gStalledFading;
 @interface Page : NSView
 @end
 @implementation Page
-// Stands in for Dia taking a second over one frame of the animation, once at each point where a check would then read it half done.
 - (void)setFrame:(NSRect)frame {
     CGFloat hidden = DPHideToolbar.progress, kept = [DPToolbarHover forPane:gPane].inPlaceProgress;
     BOOL atTheEnd = !DPShowToolbarWithTopTabs.on && hidden > 0.995 && hidden < 1, fading = DPShowToolbarWithTopTabs.on && hidden > 0.2 && kept > 0.3 && kept < 0.9;
@@ -30,7 +34,6 @@ static BOOL gStalledAtTheEnd, gStalledFading;
 }
 @end
 
-// Never ordered in, but it counts as visible to DPFindViews.
 @interface Window : NSWindow
 @end
 @implementation Window
@@ -49,6 +52,8 @@ int main(void) {
         objc_registerClassPair(objc_allocateClassPair(NSView.class, DPDiaContentPane, 0));
         objc_registerClassPair(objc_allocateClassPair(NSView.class, DPDiaToolbar, 0));
         objc_registerClassPair(objc_allocateClassPair(NSView.class, DPDiaBookmarksBar, 0));
+        NSString *home = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"hide-toolbar-settle-home-%d", getpid()]];
+        setenv("DIAPATCH_HOME", home.fileSystemRepresentation, 1);
         DPLoadPatches();
         for (NSUInteger i = 0; i < DPPatchCount; i++) DPPatches[i]->on = NO, DPPatches[i]->progress = 0;
         DPHideToolbar.install();
@@ -60,7 +65,7 @@ int main(void) {
         [window.contentView addSubview:gPane];
         DPApplyToolbar(gPane);
 
-        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"hide-toolbar-settle.json"];
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"hide-toolbar-settle-%d.json", getpid()]];
         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
         NSMutableArray<NSArray<NSString *> *> *scenarios = [NSMutableArray arrayWithObjects:
             scenario(@"hidden, a frame stalls just before the end", @[@"hideToolbar", @"revealToolbarOnHover"]),
@@ -72,6 +77,7 @@ int main(void) {
             [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
         NSData *data = [NSData dataWithContentsOfFile:path];
         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        [NSFileManager.defaultManager removeItemAtPath:home error:nil];
         if (!data) return puts("FAIL: no report"), 1;
 
         int failures = !gStalledAtTheEnd || !gStalledFading;

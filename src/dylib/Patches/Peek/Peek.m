@@ -1,163 +1,253 @@
 #import "Patches/Peek/Peek.h"
 #import "Commands/GroupTabs/GroupTabs.h"
-#import "Patches/LittleDia/LittleDia.h"
+#import "Patches/CommandBar/Tabs.h"
+#import "Patches/HideToolbar/HideToolbar.h"
+#import <objc/message.h>
 
 static NSURL *DPPeekHovered;
 static __weak id DPPeekHoveredPage, DPPeekHoveredDelegate;
 static NSUInteger DPPeekLookAheadTurn;
-static NSString *DPPeekLink, *DPPeekPressed;  // The link under the pointer, as Dia's status text says; it leaves "http://" out, so it is kept without a scheme.
-static __weak id DPPeekLinkPage, DPPeekPressedPage;
-static NSTimeInterval DPPeekPressedAt;
+
+// Pages.m owns these; the fallbacks keep a harness that links this file alone building.
+__attribute__((weak)) void DPPeekTrackPage(id page) {}
+__attribute__((weak)) void DPPeekCoolIn(NSWindow *window) {}
+__attribute__((weak)) BOOL DPPeekNativePreloadOn(void) { return NO; }
+
+static BOOL DPPeekHoverOn(void) { return DPPeek.on || DPPeekNativePreloadOn(); }
+
+static NSEventModifierFlags DPPeekModifiers(void) {
+    return NSEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask &
+           ~(NSEventModifierFlagCapsLock | NSEventModifierFlagNumericPad | NSEventModifierFlagFunction);
+}
 
 static BOOL DPPeekWanted(NSInteger disposition) {
+    if (!DPPeek.on || DPPeekGiving) return NO;
     BOOL elsewhere = disposition == DPForegroundTab || disposition == DPBackgroundTab || disposition == DPPopup || disposition == DPNewWindow;
-    NSEventModifierFlags mods = NSEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask & ~(NSEventModifierFlagCapsLock | NSEventModifierFlagNumericPad | NSEventModifierFlagFunction);
-    return DPPeek.on && !DPPeekGiving && elsewhere && mods == NSEventModifierFlagShift;  // Exactly Shift: ⌘⇧-click and ⌥⇧-click keep their meaning.
+    return elsewhere && DPPeekModifiers() == NSEventModifierFlagShift;
 }
-
-// The page clears the status as a click starts, before Dia is asked what to do with it, so the link under the pointer at mouse-down counts.
-BOOL DPPeekOverLink(id page, NSURL *url) {
-    NSString *key = url ? DPPeekLinkKey(url.absoluteString) : nil;
-    if (!page || !key) return NO;
-    if (page == DPPeekLinkPage && [key isEqual:DPPeekLink]) return YES;
-    return page == DPPeekPressedPage && [key isEqual:DPPeekPressed] && NSProcessInfo.processInfo.systemUptime - DPPeekPressedAt < 2;
-}
-
-BOOL DPPeekIsWeb(NSURL *url) { return [url isKindOfClass:NSURL.class] && [@[ @"http", @"https" ] containsObject:url.scheme.lowercaseString]; }
 
 static void DPPeekOpenLater(id delegate, id source, NSURL *url) {
-    DPPeekLookAheadTurn++;  // The link opens now; a look-ahead still waiting would load it again.
+    DPPeekLookAheadTurn++;
     NSWindow *window = NSApp.keyWindow;
+    NSString *originTabID = DPActiveTabID(window);
     NSPoint origin = NSEvent.mouseLocation;
-    dispatch_async(dispatch_get_main_queue(), ^{ DPPeekOpen(window, url, origin, delegate, source); });
+    __weak NSWindow *weakWindow = window;
+    __weak id weakDelegate = delegate, weakSource = source;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *win = weakWindow;
+        id del = weakDelegate, src = weakSource;
+        if (win && src) DPPeekOpen(win, originTabID, url, origin, del, src);
+    });
 }
 
 static void DPWebContent_didCreate(id self, SEL _cmd, id webContents, id newWebContent, NSURL *url, NSInteger disposition) {
-    if (!DPPeekWanted(disposition) || !(DPPeekShows(webContents) || (DPPeekIsWeb(url) && DPPeekCanOpen(webContents))))
+    DPPeekTrackPage(webContents);
+    DPPeekTrackPage(newWebContent);
+    if (!DPPeekWanted(disposition) || !(DPPeekShows(webContents) || (DPIsWebURL(url) && DPPeekCanOpen(webContents))))
         return (void)DPCallOriginal(DPWebContent_didCreate, self, webContents, newWebContent, url, disposition);
     DPCallOriginal(DPWebContent_didCreate, self, webContents, newWebContent, url, (NSInteger)DPIgnoreAction);
     if (DPPeekShows(webContents)) return DPPeekLoad(webContents, url);
     DPPeekOpenLater(self, webContents, url);
 }
 
-@interface DPStayingAction : NSProxy
-@property (nonatomic, strong) id action;
-@end
-
-@implementation DPStayingAction
-- (NSInteger)navigationDisposition { return DPCurrentTab; }
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector { return [self.action methodSignatureForSelector:selector]; }
-- (void)forwardInvocation:(NSInvocation *)invocation { [invocation invokeWithTarget:self.action]; }
-@end
-
-// Dia leaves a pinned row's links in its tab, so a plain click that goes to another site is Peek's to take.
 static BOOL DPPeekLeavesPinnedRow(id webContents, id action, NSInteger disposition, NSInteger policy) {
-    NSEventModifierFlags mods = NSEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask & ~(NSEventModifierFlagCapsLock | NSEventModifierFlagNumericPad | NSEventModifierFlagFunction);
     BOOL stays = disposition == DPCurrentTab || disposition == DPForegroundTab;
-    NSInteger type = [[action valueForKey:@"navigationType"] integerValue];
-    // Dia reports a click on a target=_blank link as an "other" navigation (4) into a new tab, a click on any other link as a link activation (0).
+    NSInteger type = [DPValueForKey(action, @"navigationType") integerValue];
+    // navigationType 0 is a link activation; 4 is how Dia reports target=_blank clicks.
     BOOL clicked = type == 0 || (type == 4 && disposition == DPForegroundTab);
-    if (mods || !stays || !clicked || (policy != DPCurrentTab && policy != DPForegroundTab)) return NO;
-    NSString *from = DPDomainKey([[(NSObject *)webContents valueForKey:@"url"] absoluteString]), *to = DPDomainKey([[action valueForKey:@"url"] absoluteString]);
+    if (DPPeekModifiers() || !stays || !clicked || (policy != DPCurrentTab && policy != DPForegroundTab)) return NO;
+    NSString *from = DPDomainKey([DPValueForKey(webContents, @"url") absoluteString]), *to = DPDomainKey([DPValueForKey(action, @"url") absoluteString]);
     if (!from || !to || [DPRegistrableDomain(from) isEqual:DPRegistrableDomain(to)]) return NO;
-    return !DPPeekShows(webContents) && DPPeekInPinnedRow(NSApp.keyWindow, webContents);
+    return !DPPeekShows(webContents) && DPPageInPinnedRow(NSApp.keyWindow, webContents);
+}
+
+static NSInteger DPWebContent_decidePolicy(id self, SEL _cmd, id webContents, id action);
+
+// Chromium is still deciding the navigation, so Dia gets the page once it has let go of it.
+static void DPPeekOpenInDiaLater(id delegate, id source, NSURL *url) {
+    __weak id weakDelegate = delegate, weakSource = source;
+    dispatch_async(dispatch_get_main_queue(), ^{ DPPeekOpenInDia(weakDelegate, weakSource, url); });
+}
+
+// A link that leaves a pinned tab's site: Dia's answer, then the same question as if the link stayed in the tab.
+static BOOL DPPeekPinnedLeaves(id self, SEL _cmd, id webContents, id action, NSInteger disposition, NSInteger policy) {
+    BOOL leaves = DPPeekLeavesPinnedRow(webContents, action, disposition, policy);
+    if (!leaves && policy == DPForegroundTab) {
+        // Ask Dia as if the link stayed in the tab: only an icon-only pinned tab turns that into a new tab.
+        leaves = disposition == DPCurrentTab;
+        if (disposition == DPForegroundTab && !(NSEvent.modifierFlags & NSEventModifierFlagCommand))
+            leaves = DPCallOriginal(DPWebContent_decidePolicy, self, webContents, DPActionStayingInTab(action)) == DPForegroundTab;
+    }
+    return leaves && DPIsWebURL(DPValueForKey(action, @"url"));
 }
 
 static NSInteger DPWebContent_decidePolicy(id self, SEL _cmd, id webContents, id action) {
-    NSInteger disposition = [[action valueForKey:@"navigationDisposition"] integerValue];
-    if (!DPPeekWanted(disposition)) {
+    DPPeekTrackPage(webContents);
+    NSInteger disposition = [DPValueForKey(action, @"navigationDisposition") integerValue];
+    if (!DPPeek.on) {
         NSInteger policy = DPCallOriginal(DPWebContent_decidePolicy, self, webContents, action);
-        BOOL peeks = DPPeek.on && DPPeekPinnedLinks.on, little = DPLittleDia.on && DPLittleDiaTabLinks.on;
-        if (!peeks && !little) return policy;
-        NSURL *url = [action valueForKey:@"url"];
-        // A new tab asked for by a page's own script has no link under the pointer, and would lose its opener in Little Dia.
-        BOOL clicked = disposition != DPForegroundTab || DPPeekOverLink(webContents, url);
-        // Finding a pinned row builds a menu. Without Peek's pinned links, Little Dia needs it only for a clicked link that Dia keeps in the tab.
-        BOOL leaves = (peeks || (clicked && policy == DPCurrentTab)) && DPPeekLeavesPinnedRow(webContents, action, disposition, policy);
-        if (!leaves && policy == DPForegroundTab) {
-            // Ask Dia as if the link stayed in the tab: only an icon-only pinned tab turns that into a new tab.
-            leaves = disposition == DPCurrentTab;
-            if (disposition == DPForegroundTab && !(NSEvent.modifierFlags & NSEventModifierFlagCommand)) {
-                DPStayingAction *staying = [DPStayingAction alloc];
-                staying.action = action;
-                leaves = DPCallOriginal(DPWebContent_decidePolicy, self, webContents, staying) == DPForegroundTab;
-            }
-        }
-        if ((policy == DPForegroundTab || leaves) && clicked && DPLittleDiaTakesTabLink(webContents, url, leaves)) return DPIgnoreAction;
-        if (!peeks || !leaves || !DPPeekIsWeb(url) || !DPPeekCanOpen(webContents)) return policy;
+        // Dia opens Peek itself when it picks Peek for a link, so only a link it would keep in the pinned row is handed over.
+        if (!DPPeekPinnedLinks.on || !DPPeekPinnedNative || policy == DPIgnoreAction || policy == DPPeekDisposition) return policy;
+        if (!DPPeekPinnedLeaves(self, _cmd, webContents, action, disposition, policy) || !DPPeekCanOpen(webContents)) return policy;
+        DPPeekOpenInDiaLater(self, webContents, DPValueForKey(action, @"url"));
+        return DPIgnoreAction;
+    }
+    NSURL *url = DPValueForKey(action, @"url");
+    if (DPPeekWanted(disposition)) {
+        if (DPPeekShows(webContents)) return DPCurrentTab;
+        if (!DPIsWebURL(url) || !DPPeekCanOpen(webContents)) return DPCallOriginal(DPWebContent_decidePolicy, self, webContents, action);
         DPPeekOpenLater(self, webContents, url);
         return DPIgnoreAction;
     }
-    if (DPPeekShows(webContents)) return DPCurrentTab;
-    NSURL *url = [action valueForKey:@"url"];
-    if (!DPPeekIsWeb(url) || !DPPeekCanOpen(webContents)) return DPCallOriginal(DPWebContent_decidePolicy, self, webContents, action);
+    NSInteger policy = DPCallOriginal(DPWebContent_decidePolicy, self, webContents, action);
+    if (!DPPeekPinnedLinks.on || !DPPeekPinnedLeaves(self, _cmd, webContents, action, disposition, policy) || !DPPeekCanOpen(webContents)) return policy;
     DPPeekOpenLater(self, webContents, url);
     return DPIgnoreAction;
 }
 
 static BOOL DPPeekLookAheadWanted(id page, NSURL *url) {
     NSEventModifierFlags mods = NSEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask & ~NSEventModifierFlagCapsLock;
-    return DPPeek.on && mods == NSEventModifierFlagShift && url && page && !DPPeekShows(page) && DPPeekCanOpen(page);
+    return DPPeekHoverOn() && mods == NSEventModifierFlagShift && url && page && !DPPeekShows(page) && DPPeekCanOpen(page);
+}
+
+__attribute__((weak)) NSTimeInterval DPPeekLookAheadDelay(void) { return 0.2; }
+
+static NSWindow *DPPeekWindowOfPage(id page) {
+    id view = [page respondsToSelector:@selector(nativeView)] ? ((id (*)(id, SEL))objc_msgSend)(page, @selector(nativeView)) : nil;
+    return [view isKindOfClass:NSView.class] ? ((NSView *)view).window : nil;
 }
 
 // Shift also types capitals, so wait for it to stand alone; the recheck covers Shift released with nothing to cancel it.
-static void DPPeekLookAhead(void) {
+// Hovering off a link only cools its own window's page, while letting go of Shift cools every window's.
+static void DPPeekLookAhead(BOOL released) {
     id page = DPPeekHoveredPage;
     NSURL *url = DPPeekHovered;
     NSUInteger turn = ++DPPeekLookAheadTurn;
-    if (!DPPeekLookAheadWanted(page, url)) return DPPeekCool();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    if (!DPPeekLookAheadWanted(page, url)) {
+        NSWindow *window = released ? nil : DPPeekWindowOfPage(page);
+        return window ? DPPeekCoolIn(window) : DPPeekCool();
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(DPPeekLookAheadDelay() * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (turn == DPPeekLookAheadTurn && page == DPPeekHoveredPage && [url isEqual:DPPeekHovered] && DPPeekLookAheadWanted(page, url))
-            DPPeekWarm(NSApp.keyWindow, page, url);
+            DPPeekWarm(DPPeekWindowOfPage(page) ?: NSApp.keyWindow, page, url);
     });
+}
+
+// Chromium drops http:// from the status text of http links, so 127.0.0.1:8765/a and example.com/a arrive as bare hosts.
+// A scheme that isn't a port number belongs to a real non-web link, which never warms.
+static NSURL *DPStatusWebURL(NSString *text) {
+    if (!text.length || [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) return nil;
+    // Only a scheme before the first : / ? or # is explicit; a :// further on belongs to a query or path.
+    NSRange stop = [text rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@":/?#"]];
+    if (stop.location != NSNotFound && [[text substringFromIndex:stop.location] hasPrefix:@"://"]) {
+        NSURL *url = [NSURL URLWithString:text];
+        return DPIsWebURL(url) ? url : nil;
+    }
+    NSRange end = [text rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]];
+    NSString *head = end.location == NSNotFound ? text : [text substringToIndex:end.location];
+    if (!head.length) return nil;
+    NSCharacterSet *digits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"];
+    NSString *hostPart = head, *portPart = nil;
+    if ([head hasPrefix:@"["]) {
+        NSRange close = [head rangeOfString:@"]:"];
+        if (close.location != NSNotFound) {
+            hostPart = [head substringToIndex:NSMaxRange(close) - 1];
+            portPart = [head substringFromIndex:NSMaxRange(close)];
+        }
+    } else {
+        NSRange colon = [head rangeOfString:@":"];
+        if (colon.location != NSNotFound) {
+            hostPart = [head substringToIndex:colon.location];
+            portPart = [head substringFromIndex:NSMaxRange(colon)];
+        }
+    }
+    if (!hostPart.length) return nil;
+    if (portPart && (!portPart.length || [portPart rangeOfCharacterFromSet:digits.invertedSet].location != NSNotFound)) return nil;
+    BOOL localhost = [hostPart caseInsensitiveCompare:@"localhost"] == NSOrderedSame;
+    BOOL bracketed = [hostPart hasPrefix:@"["] && [hostPart hasSuffix:@"]"];
+    BOOL dotted = [hostPart containsString:@"."] && ![hostPart hasPrefix:@"."] && ![hostPart hasSuffix:@"."];
+    if (!localhost && !bracketed && !dotted) return nil;
+    NSURL *url = [NSURL URLWithString:[@"http://" stringByAppendingString:text]];
+    return DPIsWebURL(url) ? url : nil;
 }
 
 static void DPWebContent_status(id self, SEL _cmd, id webContents, NSString *text) {
     DPCallOriginal(DPWebContent_status, self, webContents, text);
-    DPPeekLink = text.length ? DPPeekLinkKey(text) : nil;
-    DPPeekLinkPage = webContents;
-    NSURL *url = text.length ? [NSURL URLWithString:text] : nil;
-    if (!url && webContents != DPPeekHoveredPage) return;  // Other pages, the warm one included, clear their own.
-    DPPeekHovered = DPPeekIsWeb(url) ? url : nil;
+    DPPeekTrackPage(webContents);
+    if (!DPPeekHoverOn()) return;
+    if (!text.length && webContents != DPPeekHoveredPage) return;
+    NSURL *url = DPStatusWebURL(text);
+    DPPeekHovered = url;
     DPPeekHoveredPage = webContents;
     DPPeekHoveredDelegate = self;
-    DPPeekLookAhead();
+    DPPeekLookAhead(NO);
 }
 
 void DPPeekOpenDragged(NSURL *url, NSPoint origin) {
+    if (!DPPeek.on) return;
     id page = DPPeekHoveredPage;
     if (DPPeekShows(page)) return DPPeekLoad(page, url);
-    if (DPPeekCanOpen(page)) DPPeekOpen(NSApp.keyWindow, url, origin, DPPeekHoveredDelegate, page);
+    NSWindow *window = NSApp.keyWindow;
+    if (DPPeekCanOpen(page)) DPPeekOpen(window, DPActiveTabID(window), url, origin, DPPeekHoveredDelegate, page);
 }
 
+static id DPPeekMonitor;
+
+static void DPPeekSyncMonitor(BOOL on) {
+    DPSyncMonitor(&DPPeekMonitor, on, NSEventMaskFlagsChanged | NSEventMaskKeyDown, ^NSEvent *(NSEvent *event) {
+        if (!DPPeekHoverOn()) return event;
+        if (event.type == NSEventTypeKeyDown) DPPeekLookAheadTurn++;
+        else DPPeekLookAhead(YES);
+        return event;
+    });
+}
+
+void DPPeekSyncHoverMonitor(void) { DPPeekSyncMonitor(DPPeekHoverOn()); }
+
 static void DPInstallPeek(void) {
+    DPSamplesProgressColors = DPPeek.on;
     DPPeekInstallPages();
+    DPPeekInstallSelection();
     DPPeekInstallZoom();
     DPPeekInstallCursor();
+    DPPeekInstallChat();
     DPOnLaunch(^{
         DPHook(DPDiaWebContent, @selector(webContents:didCreateNewWebContent:targetURL:disposition:), (IMP)DPWebContent_didCreate);
         DPHook(DPDiaWebContent, @selector(webContents:decidePolicyForNavigationAction:), (IMP)DPWebContent_decidePolicy);
         DPHook(DPDiaWebContent, @selector(webContents:didChangeStatusText:), (IMP)DPWebContent_status);
     });
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *event) {
-        DPPeekPressed = DPPeekLink;
-        DPPeekPressedPage = DPPeekLinkPage;
-        DPPeekPressedAt = event.timestamp;
-        return event;
-    }];
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged | NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
-        if (event.type == NSEventTypeKeyDown) DPPeekLookAheadTurn++;
-        else DPPeekLookAhead();
-        return event;
-    }];
+    DPPeekSyncHoverMonitor();
+}
+
+static void DPApplyPeek(DPPatch *patch) {
+    DPSamplesProgressColors = patch->on;
+    DPPeekSyncMonitor(patch->on || DPPeekNativePreloadOn());
+    if (patch->on) DPPeekEnableChatContext();
+    else DPPeekCloseAll();
+}
+
+NSString *DPPeekPinnedLinksProblem(void) {
+    return DPIsHooked(objc_getClass(DPDiaWebContent), @selector(webContents:decidePolicyForNavigationAction:), (IMP)DPWebContent_decidePolicy)
+        ? nil : @"pinned tab links don't reach Peek";
 }
 
 static NSString *DPVerifyPeek(DPPatch *patch) {
     Class delegate = objc_getClass(DPDiaWebContent);
-    if (class_getMethodImplementation(delegate, @selector(webContents:decidePolicyForNavigationAction:)) != (IMP)DPWebContent_decidePolicy)
+    if (!DPIsHooked(delegate, @selector(webContents:decidePolicyForNavigationAction:), (IMP)DPWebContent_decidePolicy))
         return @"link clicks don't reach Peek";
-    if (class_getMethodImplementation(delegate, @selector(webContents:didCreateNewWebContent:targetURL:disposition:)) != (IMP)DPWebContent_didCreate)
+    if (!DPIsHooked(delegate, @selector(webContents:didCreateNewWebContent:targetURL:disposition:), (IMP)DPWebContent_didCreate))
         return @"new windows don't reach Peek";
+    if (!patch->on && DPPeekAllCards(nil).count) return @"Peek cards stayed open when turned off";
+    if (patch->on) {
+        NSString *context = DPPeekChatContextProblem();
+        if (context) return context;
+        NSCountedSet<NSWindow *> *visibleByWindow = [NSCountedSet set];
+        for (DPPeekCard *peek in DPPeekAllCards(nil)) {
+            if (peek.closing || peek.isHiddenOrHasHiddenAncestor || !peek.window) continue;
+            [visibleByWindow addObject:peek.window];
+            if ([visibleByWindow countForObject:peek.window] > 1) return @"multiple Peek cards are visible in one window";
+        }
+    }
     return DPPeekZoomProblem();
 }
 
@@ -165,13 +255,17 @@ DP_PATCH(DPPeek) {
     .key = @"peek",
     .order = 104,
     .title = @"Peek on Shift-Click",
-    .detail = @"Shift-click a link to preview it in a card over the page, like Arc. Click outside, press Escape or ⌘W to close it, ⌘O to open it as a tab, or use the buttons beside it.",
+    .detail = @"Deprecated: turned off in 1.2 so Dia’s built-in Shift-Click Peek takes over. Switch it back on to use DiaTweaks’ card over the page instead.",
     .symbol = @"eye.fill",
     .tint = @"systemMintColor",
     .section = @"Links",
     .classes = DPClasses(DPDiaBrowserContext, DPDiaWebContents, DPDiaWebContentsConfiguration, DPDiaContentPane),
     .install = DPInstallPeek,
+    .apply = DPApplyPeek,
     .verify = DPVerifyPeek,
+    .settings = DPSettingList({DPSettingBool, @"peekToolbar", .defaultBool = YES}, {DPSettingBool, @"peekGenie", .defaultBool = YES},
+                              {DPSettingNumber, @"peekDarkness", .defaultNumber = 0.45, .min = 0, .max = 1},
+                              {DPSettingNumber, @"peekSpeed", .defaultNumber = 0.9, .min = 0.25, .max = 3}),
     .rows = DPPeekSettingsRows,
-    .hint = @"Tip: right after Dia starts, open or switch to any tab once to start Peek.",
+    .hint = @"Dia now includes its own Peek, so DiaTweaks builds on it instead. See Genie Animation for Peek, AI Side Chat in Peek, Preload Peek on Hover and Show Peek Indicator on Tabs under Links.",
 };

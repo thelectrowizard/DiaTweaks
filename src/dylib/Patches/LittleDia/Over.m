@@ -1,8 +1,8 @@
 #import "LittleDia.h"
 #import "Patches/HideToolbar/HideToolbar.h"
 
-// A Little Dia opened from a tab sits over that tab's window: its toolbar hides, and a click on it closes Little Dia.
-static NSMapTable<NSWindow *, NSWindow *> *gOver;  // Dia's window -> the Little Dia over it.
+static NSMapTable<NSWindow *, NSWindow *> *gOver;
+static id gClickMonitor;
 
 static NSArray<NSView *> *DPToolbars(NSWindow *window) {
     NSMutableArray<NSView *> *bars = [NSMutableArray array];
@@ -23,13 +23,14 @@ static void DPFadeToolbars(NSWindow *window, BOOL hidden) {
     } completionHandler:^{
         if (hidden || !DPHideToolbar.on) return;
         for (NSView *pane in DPFindViews(DPDiaContentPane))
-            if (pane.window == window) DPApplyToolbar(pane);  // Hide Toolbar decides again what shows.
+            if (pane.window == window) DPApplyToolbar(pane);
     }];
 }
 
 BOOL DPLittleDiaIsOver(NSWindow *window) {
-    NSWindow *little = window ? [gOver objectForKey:window] : nil;
-    return little.visible;
+    if (!DPLittleDia.on || !window || !gOver.count) return NO;
+    NSWindow *little = [gOver objectForKey:window];
+    return little.visible && !little.miniaturized;
 }
 
 static void DPUncover(NSWindow *little) {
@@ -40,21 +41,33 @@ static void DPUncover(NSWindow *little) {
         }
 }
 
+void DPUncoverAllLittleDia(void) {
+    for (NSWindow *window in gOver.keyEnumerator.allObjects) {
+        [gOver removeObjectForKey:window];
+        DPFadeToolbars(window, NO);
+    }
+}
+
 void DPPutLittleDiaOver(NSWindow *little, NSWindow *window) {
     if (!little || !window || little == window) return;
     [gOver setObject:little forKey:window];
     DPFadeToolbars(window, YES);
 }
 
-void DPInstallLittleDiaOver(void) {
-    gOver = [NSMapTable weakToWeakObjectsMapTable];
-    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
-        if (DPIsLittleDiaWindow(note.object)) DPUncover(note.object);
-    }];
+void DPSyncLittleDiaOver(void) {
     NSEventMask clicks = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
-    [NSEvent addLocalMonitorForEventsMatchingMask:clicks handler:^NSEvent *(NSEvent *event) {
+    DPSyncMonitor(&gClickMonitor, DPLittleDia.on, clicks, ^NSEvent *(NSEvent *event) {
         if (!DPLittleDia.on || !DPLittleDiaIsOver(event.window)) return event;
         [[gOver objectForKey:event.window] performClose:nil];
-        return nil;  // The click only closes it.
-    }];
+        return nil;
+    });
+}
+
+void DPInstallLittleDiaOver(void) {
+    gOver = [NSMapTable weakToWeakObjectsMapTable];
+    for (NSNotificationName name in @[ NSWindowWillCloseNotification, NSWindowWillMiniaturizeNotification ])
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            if (gOver.count && DPIsLittleDiaWindow(note.object)) DPUncover(note.object);
+        }];
+    DPSyncLittleDiaOver();
 }

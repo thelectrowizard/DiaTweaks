@@ -1,11 +1,13 @@
 #import "Patches/LittleDia/Stack.m"
 
-DPPatch DPLittleDia;
+DPPatch DPLittleDia, DPLittleDiaFollowRules;
+static BOOL gReady = YES;
 BOOL DPIsLittleDiaWindow(NSWindow *window) { return NO; }
+BOOL DPLittleDiaReady(void) { return gReady; }
 
 static int failures;
 
-// Windows are named for their app: A and B are other apps', D is Dia's. "A1 A2 D1" reads front to back.
+// Window prefixes: D = Dia, A/B = other apps; lists read front to back.
 static NSWindow *invisibleWindow(void) {
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(-30000, -30000, 1, 1) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     window.alphaValue = 0;
@@ -21,11 +23,8 @@ static NSString *order(NSDictionary<NSString *, NSWindow *> *windows) {
     return [names componentsJoinedByString:@" "];
 }
 
-// Dia comes forward for a link with all its windows, Little Dia's first. Whatever else Dia opened in that moment stays in front of the rest.
-static void restores(NSString *before, NSString *opened) {
-    NSMutableDictionary<NSString *, NSWindow *> *windows = [NSMutableDictionary dictionary];
-    NSMutableArray<NSDictionary *> *stack = [NSMutableArray array];
-    NSMutableArray<NSString *> *dia = [NSMutableArray array], *names = [[before componentsSeparatedByString:@" "] mutableCopy];
+static void makeStack(NSString *before, NSMutableDictionary<NSString *, NSWindow *> *windows, NSMutableArray<NSDictionary *> *stack, NSMutableArray<NSString *> *dia) {
+    NSArray<NSString *> *names = [before componentsSeparatedByString:@" "];
     for (NSString *name in names) {
         windows[name] = invisibleWindow();
         BOOL mine = [name hasPrefix:@"D"];
@@ -33,6 +32,13 @@ static void restores(NSString *before, NSString *opened) {
         if (mine) [dia addObject:name];
     }
     for (NSString *name in names.reverseObjectEnumerator) [windows[name] orderFront:nil];
+}
+
+static void restores(NSString *before, NSString *opened) {
+    NSMutableDictionary<NSString *, NSWindow *> *windows = [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *stack = [NSMutableArray array];
+    NSMutableArray<NSString *> *dia = [NSMutableArray array];
+    makeStack(before, windows, stack, dia);
     NSArray<NSString *> *fresh = opened.length ? [opened componentsSeparatedByString:@" "] : @[];
     NSWindow *little = windows[@"L"] = invisibleWindow();
     for (NSString *name in fresh) windows[name] = invisibleWindow();
@@ -45,16 +51,10 @@ static void restores(NSString *before, NSString *opened) {
     for (NSWindow *window in windows.allValues) [window orderOut:nil];
 }
 
-// The key Little Dia window (D0) closing brings Dia's next window forward, then the app it returns to brings its front window: the rest of Dia's go back.
 static void closes(NSString *before) {
     NSMutableDictionary<NSString *, NSWindow *> *windows = [NSMutableDictionary dictionary];
     NSMutableArray<NSDictionary *> *stack = [NSMutableArray array];
-    NSArray<NSString *> *names = [before componentsSeparatedByString:@" "];
-    for (NSString *name in names) {
-        windows[name] = invisibleWindow();
-        [stack addObject:@{@"number" : @(windows[name].windowNumber), @"pid" : @(getpid() + ![name hasPrefix:@"D"])}];
-    }
-    for (NSString *name in names.reverseObjectEnumerator) [windows[name] orderFront:nil];
+    makeStack(before, windows, stack, nil);
     [windows[@"D1"] orderFront:nil];
     [windows[@"A1"] orderFront:nil];
     DPOrderBehind(windows[@"D0"], stack);
@@ -62,6 +62,53 @@ static void closes(NSString *before) {
     got = [got stringByReplacingOccurrencesOfString:@" D0" withString:@""];
     if (![got isEqual:want]) printf("FAIL closing %s: %s, want %s\n", before.UTF8String, got.UTF8String, want.UTF8String), failures++;
     for (NSWindow *window in windows.allValues) [window orderOut:nil];
+}
+
+#define EXPECT(condition, what) do { if (!(condition)) printf("FAIL %s\n", what), failures++; } while (0)
+
+static void unhide(void) { [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationWillUnhideNotification object:NSApp]; }
+
+static void pump(NSTimeInterval seconds) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (until.timeIntervalSinceNow > 0) [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+}
+
+static void veils(void) {
+    DPInstallLittleDiaStack();
+    NSWindow *window = invisibleWindow();
+    window.releasedWhenClosed = NO;
+    window.alphaValue = 0.6;
+    [window orderFront:nil];
+
+    unhide();
+    EXPECT(window.alphaValue == 0.6, "off: an unhide leaves Dia's windows alone");
+    DPLittleDia.on = YES;
+    DPLittleDiaFollowRules.on = YES;
+    unhide();
+    EXPECT(window.alphaValue == 0.6, "Follow Link Rules: links open as tabs, so nothing is veiled");
+    DPLittleDiaFollowRules.on = NO;
+    gReady = NO;
+    unhide();
+    EXPECT(window.alphaValue == 0.6, "no ready extension: nothing is veiled");
+    gReady = YES;
+
+    unhide();
+    EXPECT(window.alphaValue == 0, "an unhide veils Dia's windows until the link arrives");
+    unhide();
+    pump(0.4);
+    EXPECT(fabs(window.alphaValue - 0.6) < 0.001, "with no link, the veil lifts on its own and keeps the window's alpha");
+
+    unhide();
+    DPRestoreLittleDiaStack();
+    EXPECT(fabs(window.alphaValue - 0.6) < 0.001, "turning Little Dia off lifts the veil at once");
+
+    unhide();
+    DPLinkArrived();
+    EXPECT(!window.visible && fabs(window.alphaValue - 0.6) < 0.001, "a link puts the veiled window away and lifts the veil");
+    EXPECT([DPPutAwayWindows() containsObject:window], "the put-away window is remembered");
+    [window close];
+    EXPECT(![DPPutAwayWindows() containsObject:window], "a put-away window that closes is let go, never brought back");
+    DPLittleDia.on = NO;
 }
 
 int main(void) {
@@ -78,6 +125,7 @@ int main(void) {
         closes(@"D0 A1 D1");
         closes(@"D0 A1 A2 D1 D2");
         closes(@"D0 A1 A2 D1 A3 D2");
+        veils();
         printf(failures ? "%d stack scenarios failed\n" : "all stack scenarios pass\n", failures);
         return failures != 0;
     }

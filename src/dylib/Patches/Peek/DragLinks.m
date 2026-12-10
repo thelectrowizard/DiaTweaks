@@ -1,4 +1,6 @@
 #import "Patches/Peek/Peek.h"
+#import "Patches/PeekAnimation/PeekAnimation.h"
+#import <objc/message.h>
 
 extern DPPatch DPPeekDragLinks;
 
@@ -12,11 +14,17 @@ static const CGFloat DPZoneGap = 24, DPZoneReach = 20, DPZoneRoom = 90;
 @property (nonatomic, strong) NSImage *idleIcon, *hoverIcon;
 @property (nonatomic, strong) NSColor *idle, *accent, *line;
 @property (nonatomic) NSPoint link;
+@property (nonatomic, weak) id source;
 @property (nonatomic) BOOL hovered;
 @end
 
-static NSPanel *DPZonePanel;
+static NSPanel *DPZonePanel, *DPZoneLeaving;
+static BOOL DPZoneNative;
+// Each page's delegate, kept from the link's status text the way Peek keeps the hovered one, since a page can't be asked for it.
+static NSMapTable *DPZoneDelegates;
 static NSTimer *DPZoneRelease;
+static NSUInteger DPZoneTurn;
+NSTimeInterval DPPeekDragZoneFade = 0.35;
 
 static NSImage *DPZoneIcon(NSColor *color) {
     NSImageSymbolConfiguration *config = [[NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightSemibold]
@@ -28,17 +36,34 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
     CASpringAnimation *spring = DPPeekSpring(keyPath, response, damping);
     spring.fromValue = [(layer.presentationLayer ?: layer) valueForKeyPath:keyPath];
     spring.toValue = to;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [layer setValue:to forKeyPath:keyPath];
-    [layer addAnimation:spring forKey:keyPath];
-    [CATransaction commit];
+    DPWithoutAnimation(^{
+        [layer setValue:to forKeyPath:keyPath];
+        [layer addAnimation:spring forKey:keyPath];
+    });
+}
+
+static NSWindow *DPZoneWindowOf(id page) {
+    id native = [page respondsToSelector:@selector(nativeView)] ? ((id (*)(id, SEL))objc_msgSend)(page, @selector(nativeView)) : nil;
+    return [native isKindOfClass:NSView.class] ? ((NSView *)native).window : nil;
+}
+
+// Dia's Shift-click ends in this same call, with Peek's disposition and a new page, so Dia opens its own Peek over the source tab.
+static void DPPeekOpenNative(id source, NSURL *url, NSPoint link) {
+    SEL adopt = @selector(webContents:didCreateNewWebContent:targetURL:disposition:);
+    id delegate = source ? [DPZoneDelegates objectForKey:source] : nil;
+    NSWindow *window = DPZoneWindowOf(source);
+    if (!window || !url || ![delegate respondsToSelector:adopt]) return;
+    id page = DPPeekMakeNativePage(window, source, url);
+    if (!page) return;
+    DPPeekNoteDraggedLink(window, NSMakeRect(link.x - 40, link.y - 10, 80, 20));
+    ((void (*)(id, SEL, id, id, NSURL *, NSInteger))objc_msgSend)(delegate, adopt, source, page, url, (NSInteger)DPPeekDisposition);
 }
 
 @implementation DPPeekZone
 
-- (instancetype)initWithFrame:(NSRect)frame {
+- (instancetype)initWithFrame:(NSRect)frame appearance:(NSAppearance *)appearance {
     self = [super initWithFrame:frame];
+    self.appearance = appearance;
     self.layer = [CALayer layer];
     self.wantsLayer = YES;
     [self registerForDraggedTypes:@[ NSPasteboardTypeURL ]];
@@ -95,11 +120,10 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
 
 - (void)appear:(BOOL)shown {
     if (shown) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        self.card.opacity = 0;
-        [self.card setValue:@0.65 forKeyPath:@"transform.scale"];
-        [CATransaction commit];
+        DPWithoutAnimation(^{
+            self.card.opacity = 0;
+            [self.card setValue:@0.65 forKeyPath:@"transform.scale"];
+        });
     }
     DPZoneSpring(self.card, @"transform.scale", shown ? @1 : @0.65, 0.21, 0.66);
     DPZoneSpring(self.card, @"opacity", shown ? @1 : @0, shown ? 0.21 : 0.15, shown ? 0.66 : 1);
@@ -112,11 +136,10 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
     spring.additive = YES;
     spring.fromValue = [NSValue valueWithPoint:NSMakePoint(from.x - to.x, from.y - to.y)];
     spring.toValue = [NSValue valueWithPoint:NSZeroPoint];
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    self.card.position = to;
-    [self.card addAnimation:spring forKey:nil];
-    [CATransaction commit];
+    DPWithoutAnimation(^{
+        self.card.position = to;
+        [self.card addAnimation:spring forKey:nil];
+    });
 }
 
 - (void)setHovered:(BOOL)hovered {
@@ -134,8 +157,9 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
 
 - (NSDragOperation)track:(id<NSDraggingInfo>)info {
     NSPoint p = [self convertPoint:info.draggingLocation fromView:nil];
-    CGFloat dx = p.x - self.rest.x, dy = p.y - self.rest.y, d = hypot(dx, dy);
-    NSRect reach = NSInsetRect(NSMakeRect(self.rest.x - DPZoneCard.width / 2, self.rest.y - DPZoneCard.height / 2, DPZoneCard.width, DPZoneCard.height), -DPZoneReach, -DPZoneReach);
+    CGPoint rest = self.rest;
+    CGFloat dx = p.x - rest.x, dy = p.y - rest.y, d = hypot(dx, dy);
+    NSRect reach = NSInsetRect(NSMakeRect(rest.x - DPZoneCard.width / 2, rest.y - DPZoneCard.height / 2, DPZoneCard.width, DPZoneCard.height), -DPZoneReach, -DPZoneReach);
     BOOL over = NSPointInRect(p, reach);
     CGFloat pull = over ? 0.8 / (1 + d / (1.05 * DPZoneCard.width)) : 0;
     [self pull:CGPointMake(dx * pull, dy * pull)];
@@ -156,78 +180,155 @@ static void DPZoneSpring(CALayer *layer, NSString *keyPath, id to, CFTimeInterva
     NSURL *url = [NSURL URLFromPasteboard:info.draggingPasteboard];
     if (!self.hovered || !url) return NO;
     NSPoint link = self.link;
-    dispatch_async(dispatch_get_main_queue(), ^{ DPPeekOpenDragged(url, link); });
+    __weak id weakSource = self.source;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (DPPeek.on) DPPeekOpenDragged(url, link);
+        else DPPeekOpenNative(weakSource, url, link);
+    });
     return YES;
 }
 
 @end
 
-static void DPHideZone(void) {
+void DPPeekHideDragZone(void) {
     NSPanel *panel = DPZonePanel;
     if (!panel) return;
     DPZonePanel = nil;
     [DPZoneRelease invalidate];
     DPZoneRelease = nil;
     [(DPPeekZone *)panel.contentView appear:NO];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    DPZoneLeaving = panel;
+    NSUInteger turn = ++DPZoneTurn;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(DPPeekDragZoneFade * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (turn != DPZoneTurn) return;
+        DPZoneLeaving = nil;
         [panel.parentWindow removeChildWindow:panel];
         [panel orderOut:nil];
     });
 }
 
-static void DPShowZone(NSWindow *window, NSPoint pointer) {
-    DPHideZone();
+// A drag begun while the last zone is still fading out takes that panel over instead of stacking a second one.
+static NSPanel *DPZoneReusable(NSWindow *window) {
+    NSPanel *panel = DPZoneLeaving;
+    DPZoneLeaving = nil;
+    DPZoneTurn++;
+    if (panel && panel.parentWindow == window) return panel;
+    [panel.parentWindow removeChildWindow:panel];
+    [panel orderOut:nil];
+    return nil;
+}
+
+static void DPShowZone(NSWindow *window, NSPoint pointer, id source) {
+    if (!window) return;
+    DPPeekHideDragZone();
     CGFloat above = pointer.y + DPZoneGap + DPZoneCard.height / 2, below = pointer.y - DPZoneGap - DPZoneCard.height / 2;
     CGFloat y = above + DPZoneCard.height / 2 < NSMaxY([window convertRectToScreen:window.contentLayoutRect]) ? above : below;
     NSSize size = NSMakeSize(DPZoneCard.width + 2 * DPZoneRoom, DPZoneCard.height + 2 * DPZoneRoom);
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(pointer.x - size.width / 2, y - size.height / 2, size.width, size.height)
-                                                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                  backing:NSBackingStoreBuffered
-                                                    defer:NO];
-    panel.opaque = NO;
-    panel.backgroundColor = NSColor.clearColor;
-    panel.hasShadow = NO;
-    panel.releasedWhenClosed = NO;
-    panel.appearance = window.effectiveAppearance;
-    DPPeekZone *zone = [[DPPeekZone alloc] initWithFrame:(NSRect){NSZeroPoint, size}];
+    NSRect frame = NSMakeRect(pointer.x - size.width / 2, y - size.height / 2, size.width, size.height);
+    NSPanel *panel = DPZoneReusable(window);
+    DPPeekZone *zone = (DPPeekZone *)panel.contentView;
+    if (panel) {
+        [panel setFrame:frame display:NO];
+        [zone setHovered:NO];
+        [zone pull:CGPointZero];
+    } else {
+        panel = [[NSPanel alloc] initWithContentRect:frame
+                                           styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                             backing:NSBackingStoreBuffered
+                                               defer:NO];
+        panel.opaque = NO;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.hasShadow = NO;
+        panel.releasedWhenClosed = NO;
+        panel.appearance = window.effectiveAppearance;
+        zone = [[DPPeekZone alloc] initWithFrame:(NSRect){NSZeroPoint, size} appearance:window.effectiveAppearance];
+        panel.contentView = zone;
+        [window addChildWindow:panel ordered:NSWindowAbove];
+    }
     zone.link = pointer;
-    panel.contentView = zone;
-    [window addChildWindow:panel ordered:NSWindowAbove];
+    zone.source = source;
     [zone appear:YES];
     DPZonePanel = panel;
     // A drop elsewhere ends the session only after the drag image slides home, so hide on release.
     DPZoneRelease = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *timer) {
-        if (!(NSEvent.pressedMouseButtons & 1)) DPHideZone();
+        if (!(NSEvent.pressedMouseButtons & 1)) DPPeekHideDragZone();
     }];
     [NSRunLoop.mainRunLoop addTimer:DPZoneRelease forMode:NSRunLoopCommonModes];
 }
 
+static id DPZonePageOf(NSView *view) {
+    for (id page in DPPeekKnownWebContents()) {
+        id native = [page respondsToSelector:@selector(nativeView)] ? ((id (*)(id, SEL))objc_msgSend)(page, @selector(nativeView)) : nil;
+        if ([native isKindOfClass:NSView.class] && ([view isDescendantOf:native] || [native isDescendantOf:view])) return page;
+    }
+    return nil;
+}
+
+// The card only shows when dropping on it opens something: DiaTweaks' own Peek, or Dia's with the page and delegate to ask it.
+static id DPZoneSourceFor(NSView *view) {
+    if (!DPPeekDragLinks.on) return nil;
+    if (DPPeek.on) return NSNull.null;
+    id page = DPZoneNative ? DPZonePageOf(view) : nil;
+    return page && [DPZoneDelegates objectForKey:page] ? page : nil;
+}
+
 static NSDraggingSession *DPPage_beginDrag(NSView *self, SEL _cmd, NSArray<NSDraggingItem *> *items, NSEvent *event, id source) {
     NSDraggingSession *session = DPCallOriginal(DPPage_beginDrag, self, items, event, source);
-    NSURL *url = DPPeek.on && DPPeekDragLinks.on ? [NSURL URLFromPasteboard:session.draggingPasteboard] : nil;
-    if (!DPPeekIsWeb(url)) return session;
-    DPShowZone(self.window, [self.window convertPointToScreen:event.locationInWindow]);
+    id page = DPZoneSourceFor(self);
+    NSURL *url = page ? [NSURL URLFromPasteboard:session.draggingPasteboard] : nil;
+    if (!DPIsWebURL(url)) return session;
+    DPShowZone(self.window, [self.window convertPointToScreen:event.locationInWindow], page == NSNull.null ? nil : page);
     return session;
 }
 
 static void DPPage_dragEnded(NSView *self, SEL _cmd, NSDraggingSession *session, NSPoint point, NSDragOperation operation) {
     DPCallOriginal(DPPage_dragEnded, self, session, point, operation);
-    DPHideZone();
+    DPPeekHideDragZone();
+}
+
+static void DPZone_status(id self, SEL _cmd, id webContents, NSString *text) {
+    DPCallOriginal(DPZone_status, self, webContents, text);
+    if (!webContents) return;
+    DPPeekTrackPage(webContents);
+    if (!DPZoneDelegates) DPZoneDelegates = [NSMapTable weakToWeakObjectsMapTable];
+    [DPZoneDelegates setObject:self forKey:webContents];
+}
+
+// Dia's delegate is a Swift class that may not exist yet at install, so this runs again at launch; hooking twice is a no-op.
+static void DPZoneHookDelegate(void) {
+    DPHook(DPDiaWebContent, @selector(webContents:didChangeStatusText:), (IMP)DPZone_status);
 }
 
 static void DPInstallPeekDragLinks(void) {
+    DPZoneNative = objc_getClass(DPPeekHostViewName()) && objc_getClass(DPPeekViewControllerName()) && DPPeekKnowsHost();
+    if (!DPZoneNative && !DPPeek.on) {
+        DPPeekDragLinks.unavailable = YES;
+        DPPeekDragLinks.on = NO;
+        return (void)NSLog(@"DiaPatches: Drag Links to Peek doesn't know this Dia's Peek, so it stays off");
+    }
     DPHook("WebContentsViewCocoa", @selector(beginDraggingSessionWithItems:event:source:), (IMP)DPPage_beginDrag);
     DPHook("WebContentsViewCocoa", @selector(draggingSession:endedAtPoint:operation:), (IMP)DPPage_dragEnded);
+    if (!DPZoneNative) return;
+    // The new page's top band colour reaches Dia's pane through Peek's own page hooks.
+    DPPeekInstallPages();
+    if (objc_getClass(DPDiaWebContent)) DPZoneHookDelegate();
+    DPOnLaunch(^{ DPZoneHookDelegate(); });
+}
+
+static void DPApplyPeekDragLinks(DPPatch *patch) {
+    if (!patch->on) DPPeekHideDragZone();
 }
 
 DP_PATCH(DPPeekDragLinks) {
     .key = @"peekDragLinks",
-    .order = 104,
+    .order = 110,
     .title = @"Drag Links to Peek",
     .detail = @"Drag a link and a small card appears above it. Drop the link on the card to open it in Peek, no Shift needed.",
     .symbol = @"hand.point.up.left.fill",
     .tint = @"systemMintColor",
+    .section = @"Links",
     .classes = DPClasses("WebContentsViewCocoa"),
     .install = DPInstallPeekDragLinks,
-    .requires = @"peek",
+    .apply = DPApplyPeekDragLinks,
+    .hint = @"Works with Dia’s built-in Peek in Dia 1.59 Early Birds and later. Keep Shift-click Peek turned on in Dia → Settings → Tabs.",
 };

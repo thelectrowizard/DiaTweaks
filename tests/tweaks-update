@@ -40,7 +40,6 @@ check "source build on another branch" true "$forked"
 check "source build GitHub doesn't know" true "$unknown"
 check "source build with a malformed commit" true "not-a-commit"
 
-# A release install is offered a release it doesn't have, whatever commit it was built from.
 printf '<plist><dict><key>digest</key><string>sha256:old</string><key>tag</key><string>v1.0.0</string></dict></plist>' > "$temporary/home/release.plist"
 check "release install, newer release" true "$newer"
 printf '<plist><dict><key>digest</key><string>sha256:aaaa</string><key>tag</key><string>v2.0.0</string></dict></plist>' > "$temporary/home/release.plist"
@@ -51,14 +50,67 @@ check "release install, same release" false "$older"
 rmdir "$temporary/home/app-icons"
 check "release install, same release missing a file" true "$older"
 
-# self-update says why it staged nothing.
 rm -f "$temporary/home/release.plist"
 message=$(DIAPATCH_HOME="$temporary/home" DIAPATCH_CACHE="$temporary/cache" DIAPATCH_RELEASES="file://$temporary/release.json" \
     DIAPATCH_COMPARE="file://$temporary/compare" DIAPATCH_COMMIT="$newer" "$diapatch" self-update)
 case $message in *"older than the source build 1111111 "*) echo "ok   self-update names the reason" ;;
     *) echo "FAIL self-update said: $message" >&2; failures=$((failures + 1)) ;; esac
 
-# A Dia download that unpacks but can't be used is remembered for its build, so the launch check doesn't fetch it again.
+mkdir "$temporary/web-home" "$temporary/expanded" "$temporary/patch-compare"
+printf 'HTTP/2 302 \r\nlocation: https://github.com/JaceThings/DiaTweaks/releases/tag/v2.0.0\r\n\r\n' > "$temporary/web-latest"
+cat > "$temporary/expanded/v2.0.0" <<'HTML'
+<ul data-view-component="true">
+  <li class="Box-row d-flex flex-column flex-md-row">
+    <a href="/JaceThings/DiaTweaks/releases/download/v2.0.0/DiaTweaks.zip"><span class="text-bold">DiaTweaks.zip</span></a>
+    <span class="Truncate-text">sha256:0e6007d7aeb5738a1cdf02accc77f3c27db2e6d313394e24ae9ddff3da275e23</span>
+    <span class="color-fg-muted text-right">28.1 MB</span>
+  </li>
+  <li class="Box-row d-flex flex-column flex-md-row">
+    <a href="/JaceThings/DiaTweaks/archive/refs/tags/v2.0.0.zip"><span class="text-bold">Source code</span> (zip)</a>
+  </li>
+  <li class="Box-row d-flex flex-column flex-md-row">
+    <a href="/JaceThings/DiaTweaks/archive/refs/tags/v2.0.0.tar.gz"><span class="text-bold">Source code</span> (tar.gz)</a>
+  </li>
+</ul>
+HTML
+: > "$temporary/patch-compare/$newer...v2.0.0.patch"
+: > "$temporary/patch-compare/$same...v2.0.0.patch"
+printf 'From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] release\n' > "$temporary/patch-compare/$older...v2.0.0.patch"
+printf 'From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] release\n' > "$temporary/patch-compare/$forked...v2.0.0.patch"
+
+check_web() {
+    available=$(DIAPATCH_HOME="$temporary/web-home" DIAPATCH_CACHE="$temporary/web-cache" DIAPATCH_FEED="file://$temporary/none.xml" \
+        DIAPATCH_RELEASES="file://$temporary/web-latest" DIAPATCH_EXPANDED_ASSETS="file://$temporary/expanded" \
+        DIAPATCH_COMPARE="file://$temporary/patch-compare" DIAPATCH_COMMIT="${3-}" "$diapatch" check --json \
+        | plutil -extract tweaks.available raw -o - -)
+    if [ "$available" = "$2" ]; then echo "ok   $1"; else echo "FAIL $1: available is $available, expected $2" >&2; failures=$((failures + 1)); fi
+}
+
+check_web "web release + .patch compare: ahead" false "$newer"
+check_web "web release + .patch compare: same" false "$same"
+check_web "web release + .patch compare: older" true "$older"
+check_web "web release + .patch compare: forked" true "$forked"
+check_web "web release + .patch compare: unknown" true "$unknown"
+
+web_json=$(DIAPATCH_HOME="$temporary/web-home" DIAPATCH_CACHE="$temporary/web-cache" DIAPATCH_FEED="file://$temporary/none.xml" \
+    DIAPATCH_RELEASES="file://$temporary/web-latest" DIAPATCH_EXPANDED_ASSETS="file://$temporary/expanded" \
+    DIAPATCH_COMPARE="file://$temporary/patch-compare" DIAPATCH_COMMIT="$older" "$diapatch" check --json)
+web_tag=$(printf '%s' "$web_json" | plutil -extract tweaks.latest raw -o - -)
+web_notes=$(printf '%s' "$web_json" | plutil -extract tweaks.releaseNotes raw -o - -)
+web_size=$(printf '%s' "$web_json" | plutil -extract tweaks.size raw -o - -)
+if [ "$web_tag" = "v2.0.0" ] && [ "$web_notes" = "https://github.com/JaceThings/DiaTweaks/releases/tag/v2.0.0" ] && [ "$web_size" -gt 29000000 ]; then
+    echo "ok   web release parses tag, notes and asset size"
+else
+    echo "FAIL web release fields: tag=$web_tag notes=$web_notes size=$web_size" >&2
+    failures=$((failures + 1))
+fi
+
+web_message=$(DIAPATCH_HOME="$temporary/web-home" DIAPATCH_CACHE="$temporary/web-cache" \
+    DIAPATCH_RELEASES="file://$temporary/web-latest" DIAPATCH_EXPANDED_ASSETS="file://$temporary/expanded" \
+    DIAPATCH_COMPARE="file://$temporary/patch-compare" DIAPATCH_COMMIT="$newer" "$diapatch" self-update)
+case $web_message in *"older than the source build 1111111 "*) echo "ok   web self-update names the reason" ;;
+    *) echo "FAIL web self-update said: $web_message" >&2; failures=$((failures + 1)) ;; esac
+
 dia() {
     DIAPATCH_HOME="$temporary/dia-home" DIAPATCH_CACHE="$temporary/dia-cache" DIAPATCH_APP="$temporary/none.app" \
         DIAPATCH_FEED="file://$temporary/dia.xml" DIAPATCH_RELEASES="file://$temporary/release.json" "$diapatch" "$@"
@@ -97,4 +149,73 @@ echo garbage > "$temporary/Dia.zip"
 offer 200
 dia update > /dev/null 2>&1 || true
 expect "a download that doesn't unpack is not remembered" silent
+
+expect "unreachable feed fails update" sh -c "! DIAPATCH_HOME='$temporary/dia-home' DIAPATCH_CACHE='$temporary/dia-cache' DIAPATCH_APP='$temporary/none.app' DIAPATCH_FEED='file://$temporary/missing.xml' '$diapatch' update >/dev/null 2>&1"
+
+printf '{"tag_name":"v2.0.0","assets":"oops"}\n' > "$temporary/bad-assets.json"
+expect "non-array assets JSON is rejected cleanly" sh -c "DIAPATCH_HOME='$temporary/home' DIAPATCH_CACHE='$temporary/cache' DIAPATCH_FEED='file://$temporary/none.xml' DIAPATCH_RELEASES='file://$temporary/bad-assets.json' '$diapatch' check --json >/dev/null"
+
+printf '{"tag_name":"v2.0.0","assets":[{"name":"DiaTweaks.zip","digest":"sha256:aaaa"}]}\n' > "$temporary/missing-url.json"
+expect "missing browser_download_url is rejected cleanly" sh -c "DIAPATCH_HOME='$temporary/home' DIAPATCH_CACHE='$temporary/cache' DIAPATCH_FEED='file://$temporary/none.xml' DIAPATCH_RELEASES='file://$temporary/missing-url.json' '$diapatch' check --json >/dev/null"
+
+printf '\xff\xfe\xfd' > "$temporary/nonutf8.bin"
+expect "non-UTF8 feed and release responses do not crash" sh -c "DIAPATCH_HOME='$temporary/home' DIAPATCH_CACHE='$temporary/cache' DIAPATCH_FEED='file://$temporary/nonutf8.bin' DIAPATCH_RELEASES='file://$temporary/nonutf8.bin' '$diapatch' check --json >/dev/null"
+
+start=$(date +%s)
+DIAPATCH_HOME="$temporary/relaunch-home" DIAPATCH_CACHE="$temporary/relaunch-cache" DIAPATCH_APP="$temporary/missing.app" "$diapatch" install --relaunch >/dev/null 2>&1 || true
+elapsed=$(( $(date +%s) - start ))
+expect "install --relaunch on missing app exits promptly" test "$elapsed" -lt 10
+
+staged="$temporary/apply-home/staged/DiaTweaks"
+mkdir -p "$staged/app-icons"
+for name in DiaPatches.dylib diapatch diatweaks; do
+    cp "$diapatch" "$staged/$name"
+    codesign --remove-signature "$staged/$name"
+done
+printf '{}' > "$staged/patches.json"
+printf '<plist><dict><key>digest</key><string>sha256:aaaa</string><key>tag</key><string>v2.0.0</string></dict></plist>' > "$staged/release.plist"
+DIAPATCH_HOME="$temporary/apply-home" DIAPATCH_CACHE="$temporary/apply-cache" DIAPATCH_RELEASES="file://$temporary/release.json" \
+    DIAPATCH_IDENTITY="-" "$diapatch" apply --tweaks >/dev/null
+expect "apply --tweaks signs DiaPatches.dylib" codesign --verify --strict "$temporary/apply-home/DiaPatches.dylib"
+expect "apply --tweaks signs diapatch" codesign --verify --strict "$temporary/apply-home/bin/diapatch"
+expect "apply --tweaks signs diatweaks" codesign --verify --strict "$temporary/apply-home/bin/diatweaks"
+
+# Dia quarantines what its children write, and codesign rewrites what it signs.
+cat > "$temporary/quarantined.c" <<'C'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    void *lib = dlopen("/usr/lib/system/libquarantine.dylib", RTLD_NOW);
+    void *(*alloc)(void) = lib ? dlsym(lib, "_qtn_proc_alloc") : 0;
+    int (*identifier)(void *, const char *) = lib ? dlsym(lib, "_qtn_proc_set_identifier") : 0;
+    int (*flags)(void *, uint32_t) = lib ? dlsym(lib, "_qtn_proc_set_flags") : 0;
+    int (*apply)(void *) = lib ? dlsym(lib, "_qtn_proc_apply_to_self") : 0;
+    if (argc < 2 || !alloc || !identifier || !flags || !apply) return 2;
+    void *process = alloc();
+    identifier(process, "Dia");
+    flags(process, 0x0081);
+    if (apply(process)) return 3;
+    execv(argv[1], argv + 1);
+    return 4;
+}
+C
+clang -o "$temporary/quarantined" "$temporary/quarantined.c"
+"$temporary/quarantined" /usr/bin/touch "$temporary/quarantined-probe"
+expect "a quarantined run stamps quarantine on what it writes" sh -c "xattr -p com.apple.quarantine '$temporary/quarantined-probe' >/dev/null"
+staged="$temporary/quarantined-home/staged/DiaTweaks"
+mkdir -p "$staged/app-icons"
+for name in DiaPatches.dylib diapatch diatweaks; do
+    cp "$diapatch" "$staged/$name"
+    codesign --remove-signature "$staged/$name"
+done
+printf '{}' > "$staged/patches.json"
+printf '<plist><dict><key>digest</key><string>sha256:aaaa</string><key>tag</key><string>v2.0.0</string></dict></plist>' > "$staged/release.plist"
+DIAPATCH_HOME="$temporary/quarantined-home" DIAPATCH_CACHE="$temporary/quarantined-cache" DIAPATCH_RELEASES="file://$temporary/release.json" \
+    DIAPATCH_IDENTITY="-" "$temporary/quarantined" "$diapatch" apply --tweaks >/dev/null
+for installed in DiaPatches.dylib bin/diapatch bin/diatweaks; do
+    expect "apply --tweaks from Dia signs $installed" codesign --verify --strict "$temporary/quarantined-home/$installed"
+    expect "apply --tweaks from Dia leaves $installed unquarantined" sh -c "! xattr -p com.apple.quarantine '$temporary/quarantined-home/$installed' >/dev/null 2>&1"
+done
+
 [ "$failures" = 0 ]

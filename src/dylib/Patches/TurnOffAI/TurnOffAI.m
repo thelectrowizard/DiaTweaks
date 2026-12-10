@@ -1,23 +1,57 @@
 #import "TurnOffAI.h"
+#import "Patches/HideConnectAppPrompts/HideConnectAppPrompts.h"
 #import "Updates/Updates.h"
 
 #define DPDiaCapabilitiesToolbar "_TtC23AssistantCapabilitiesUI32AssistantCapabilitiesToolbarView"
 #define DPDiaTabCardActions      "_TtC5TabUI21TabPopoverActionsView"
 #define DPDiaPlaceholderText     "_TtC5ARCUI23TextViewWithPlaceholder"
 #define DPDiaChatSidebar         "_TtC6Window30AssistantSidebarViewController"
+#define DPDiaTabPaneControls     "PaneControls.TabPaneControlsView"
+#define DPDiaTabSuggestionPill   "PaneControls.TabAppSuggestionPill"
+#define DPDiaTabBrowserUseButton "PaneControls.TabBrowserUseButton"
+#define DPDiaTabBrowserUseCtrls  "PaneControls.TabBrowserUseSessionControls"
+#define DPDiaBrowserUseStatus    "NavigationBar.BrowserUseNavigationStatusView"
+#define DPDiaPaneBrowserUseStat  "NavigationBar.PaneBrowserUseNavigationStatusView"
 
 BOOL DPIsAITitle(NSString *title) {
     if (![title isKindOfClass:NSString.class] || [title hasPrefix:@"Chat with Support"]) return NO;
-    NSString *lower = title.lowercaseString;
-    return [@[ @"Chat…", @"New Chat", @"Focus Chat", @"Send Chat Prompt Now", @"Open Daily Brief", @"Personalize Dia", @"Chat events", @"Daily report" ]
-               containsObject:title]
-        || [lower hasPrefix:@"chat with "] || [lower hasPrefix:@"ask dia"];
+    static NSSet<NSString *> *titles;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        titles = [NSSet setWithArray:@[
+            @"Chat…", @"New Chat", @"Focus Chat", @"Send Chat Prompt Now", @"Open Daily Brief",
+            @"Personalize Dia", @"Chat events", @"Daily report", @"Browser Use", @"Autopilot", @"Scheduled Tasks"
+        ]];
+    });
+    if ([titles containsObject:title]) return YES;
+    NSStringCompareOptions prefix = NSCaseInsensitiveSearch | NSAnchoredSearch;
+    return [title rangeOfString:@"chat with " options:prefix].location != NSNotFound
+        || [title rangeOfString:@"ask dia" options:prefix].location != NSNotFound
+        || [title rangeOfString:@"autopilot" options:prefix].location != NSNotFound;
+}
+
+static BOOL DPIsAIIvarChild(NSView *view) {
+    static const char *const names[] = {
+        "browserUseButton", "browserUseControl", "browserUseSessionControls", "scheduleButton", "appSuggestionPill", NULL
+    };
+    for (NSView *up = view.superview; up; up = up.superview) {
+        if (!DPIsKind(up, DPDiaAddressField) && !DPIsKind(up, DPDiaTabPaneControls)) continue;
+        for (const char *const *name = names; *name; name++) {
+            void **slot = DPIvar(up, *name);
+            if (slot && *slot == (__bridge void *)view) return YES;
+        }
+        break;
+    }
+    return NO;
 }
 
 static BOOL DPIsAIView(NSView *view) {
-    return DPHasLabel(view, @"Chat with this tab") || DPIsKind(view, DPDiaLibraryButton) || DPIsKind(view, DPDiaLibraryCell)
+    return DPIsChatButton(view) || DPIsKind(view, DPDiaLibraryButton) || DPIsKind(view, DPDiaLibraryCell)
         || DPIsKind(view, DPDiaSkillsSuggestions) || DPIsKind(view, DPDiaPersonalizeButton) || DPIsKind(view, DPDiaChatUsage)
-        || DPIsKind(view, DPDiaCapabilityButton);
+        || DPIsKind(view, DPDiaCapabilityButton) || DPIsKind(view, DPDiaTrialButton) || DPIsKind(view, DPDiaAppsUpsellBar)
+        || DPIsKind(view, DPDiaTabSuggestionPill) || DPIsKind(view, DPDiaTabBrowserUseButton)
+        || DPIsKind(view, DPDiaTabBrowserUseCtrls) || DPIsKind(view, DPDiaBrowserUseStatus)
+        || DPIsKind(view, DPDiaPaneBrowserUseStat) || DPIsAIIvarChild(view);
 }
 
 static void DPHost_layout(NSView *self, SEL _cmd) {
@@ -27,13 +61,24 @@ static void DPHost_layout(NSView *self, SEL _cmd) {
 }
 
 static NSHashTable<NSView *> *DPMorningBriefs;
+static char DPBriefHiddenKey;
+
+static void DPHideBrief(NSView *section) {
+    if (DPTurnOffAI.on && !section.hidden) {
+        section.hidden = YES;
+        DPSet(section, &DPBriefHiddenKey, @YES);
+    } else if (!DPTurnOffAI.on && DPGet(section, &DPBriefHiddenKey)) {
+        section.hidden = NO;
+        DPSet(section, &DPBriefHiddenKey, nil);
+    }
+}
 
 static void DPSettingsHeader_layout(NSView *self, SEL _cmd) {
     DPCallOriginal(DPSettingsHeader_layout, self);
     NSTextField *title = (NSTextField *)DPFindView(self, ^BOOL(NSView *view) { return [view isKindOfClass:NSTextField.class]; });
     if (![title.stringValue isEqual:@"Morning Brief"] || !self.superview) return;
     [DPMorningBriefs addObject:self.superview];
-    if (DPTurnOffAI.on) self.superview.hidden = YES;
+    DPHideBrief(self.superview);
 }
 
 static NSHashTable<NSViewController *> *DPChatSidebars;
@@ -47,7 +92,7 @@ static void DPCloseChat(NSViewController *sidebar) {
 static void DPChatSidebar_viewWillLayout(NSViewController *self, SEL _cmd) {
     DPCallOriginal(DPChatSidebar_viewWillLayout, self);
     [DPChatSidebars addObject:self];
-    dispatch_async(dispatch_get_main_queue(), ^{ DPCloseChat(self); });
+    if (DPTurnOffAI.on) dispatch_async(dispatch_get_main_queue(), ^{ DPCloseChat(self); });
 }
 
 static NSHashTable<NSTextView *> *DPPlaceholderViews;
@@ -62,6 +107,9 @@ static NSAttributedString *DPPlaceholder_get(NSTextView *self, SEL _cmd) {
 }
 
 static NSHashTable<NSMenuItem *> *DPAIItems;
+static NSSet<NSString *> *DPAIShortcuts;
+static BOOL DPAIPlainShortcuts;
+static id DPAIKeyMonitor;
 static char DPDiaHiddenKey;
 
 static void DPItem_setHidden(NSMenuItem *self, SEL _cmd, BOOL hidden) {
@@ -70,13 +118,26 @@ static void DPItem_setHidden(NSMenuItem *self, SEL _cmd, BOOL hidden) {
     DPCallOriginal(DPItem_setHidden, self, hidden || (ai && DPTurnOffAI.on));
 }
 
+static void DPItem_setKeyEquivalent(NSMenuItem *self, SEL _cmd, NSString *key) {
+    DPCallOriginal(DPItem_setKeyEquivalent, self, key);
+    if ([DPAIItems containsObject:self]) DPAIShortcuts = nil;
+}
+
+static void DPItem_setKeyEquivalentModifierMask(NSMenuItem *self, SEL _cmd, NSEventModifierFlags mask) {
+    DPCallOriginal(DPItem_setKeyEquivalentModifierMask, self, mask);
+    if ([DPAIItems containsObject:self]) DPAIShortcuts = nil;
+}
+
 static void DPTrack(NSMenuItem *item) {
     if (!DPIsAITitle(item.title)) return;
     if (![DPAIItems containsObject:item]) {
         DPSet(item, &DPDiaHiddenKey, @(item.hidden));
         [DPAIItems addObject:item];
     }
-    item.hidden = [DPGet(item, &DPDiaHiddenKey) boolValue];
+    DPAIShortcuts = nil;
+    BOOL diaHidden = [DPGet(item, &DPDiaHiddenKey) boolValue];
+    BOOL wantHidden = diaHidden || DPTurnOffAI.on;
+    if (item.hidden != wantHidden) item.hidden = diaHidden;
 }
 
 static void DPTrackMenu(NSMenu *menu) {
@@ -97,15 +158,36 @@ static void DPMenu_insertItem(NSMenu *self, SEL _cmd, NSMenuItem *item, NSIntege
 }
 
 static const NSEventModifierFlags DPModifiers = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
+static const NSEventModifierFlags DPChordModifiers = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption;
 
-// Dia runs its shortcuts, including ones set in its settings, ahead of the menus, so a hidden menu item's shortcut still works.
+static NSString *DPSignShortcut(NSEventModifierFlags mods, NSString *key) {
+    return key.length ? [NSString stringWithFormat:@"%lx:%@", (unsigned long)(mods & DPModifiers), key.lowercaseString] : nil;
+}
+
+static NSSet<NSString *> *DPAIShortcutSet(void) {
+    if (DPAIShortcuts) return DPAIShortcuts;
+    NSMutableSet<NSString *> *set = [NSMutableSet set];
+    BOOL plain = NO;
+    for (NSMenuItem *item in DPAIItems) {
+        NSString *signedKey = DPSignShortcut(item.keyEquivalentModifierMask, item.keyEquivalent);
+        if (!signedKey) continue;
+        [set addObject:signedKey];
+        if (!(item.keyEquivalentModifierMask & DPChordModifiers)) plain = YES;
+    }
+    DPAIPlainShortcuts = plain;
+    return DPAIShortcuts = [set copy];
+}
+
+// Dia dispatches shortcuts ahead of menus, so hidden AI items must be blocked here.
 static BOOL DPIsAIShortcut(NSEvent *event) {
     NSEventModifierFlags mods = event.modifierFlags & DPModifiers;
-    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
-    for (NSMenuItem *item in DPAIItems)
-        if (item.keyEquivalent.length && [item.keyEquivalent.lowercaseString isEqual:key] && (item.keyEquivalentModifierMask & DPModifiers) == mods) return YES;
-    BOOL inBar = [NSStringFromClass([event.window.firstResponder class]) hasPrefix:@"_TtCC15BoostCommandBar"];
-    return inBar && (event.keyCode == 36 || event.keyCode == 76) && mods == (NSEventModifierFlagCommand | NSEventModifierFlagControl);
+    NSSet<NSString *> *shortcuts = DPAIShortcutSet();
+    if ((mods & DPChordModifiers) || DPAIPlainShortcuts) {
+        NSString *signedKey = DPSignShortcut(mods, event.charactersIgnoringModifiers);
+        if (signedKey && [shortcuts containsObject:signedKey]) return YES;
+    }
+    if ((event.keyCode != 36 && event.keyCode != 76) || mods != (NSEventModifierFlagCommand | NSEventModifierFlagControl)) return NO;
+    return [NSStringFromClass([event.window.firstResponder class]) hasPrefix:@"_TtCC15BoostCommandBar"];
 }
 
 static BOOL gCutOff;
@@ -121,7 +203,7 @@ static void DPCutOffAIServers(void) {
 }
 
 static void DPOfferRelaunch(DPPatch *patch) {
-    if (patch->on == gCutOff || patch->on != DPSavedOn(patch)) return;  // the self-test flips patches without saving
+    if (DPTesting || patch->on == gCutOff || patch->on != DPSavedOn(patch)) return;
     NSAlert *alert = [NSAlert new];
     alert.messageText = patch->on ? @"Relaunch Dia to cut off its AI servers" : @"Relaunch Dia to reconnect its AI servers";
     alert.informativeText = patch->on ? @"Until then, AI is hidden, but Dia can still reach its AI servers." : @"Until then, chat can’t reach them.";
@@ -130,35 +212,61 @@ static void DPOfferRelaunch(DPPatch *patch) {
     if ([alert runModal] == NSAlertFirstButtonReturn) DPHandOffAndQuit(@[ @"apply" ]);
 }
 
+static void DPSyncAIMonitor(void) {
+    DPSyncMonitor(&DPAIKeyMonitor, DPTurnOffAI.on, NSEventMaskKeyDown, ^NSEvent *(NSEvent *event) {
+        return DPTurnOffAI.on && !DPShortcutRecording() && DPIsAIShortcut(event) ? nil : event;
+    });
+}
+
 static void DPInstallTurnOffAI(void) {
     DPCutOffAIServers();
     DPAIItems = [NSHashTable weakObjectsHashTable];
+    DPAIShortcuts = nil;
     DPPlaceholderViews = [NSHashTable weakObjectsHashTable];
     DPMorningBriefs = [NSHashTable weakObjectsHashTable];
     DPChatSidebars = [NSHashTable weakObjectsHashTable];
     DPHookClass(NSMenu.class, @selector(addItem:), (IMP)DPMenu_addItem);
     DPHookClass(NSMenu.class, @selector(insertItem:atIndex:), (IMP)DPMenu_insertItem);
     DPHookClass(NSMenuItem.class, @selector(setHidden:), (IMP)DPItem_setHidden);
+    DPHookClass(NSMenuItem.class, @selector(setKeyEquivalent:), (IMP)DPItem_setKeyEquivalent);
+    DPHookClass(NSMenuItem.class, @selector(setKeyEquivalentModifierMask:), (IMP)DPItem_setKeyEquivalentModifierMask);
     DPHook(DPDiaCapabilitiesToolbar, @selector(layout), (IMP)DPHost_layout);
     DPHook(DPDiaTabCardActions, @selector(layout), (IMP)DPHost_layout);
+    DPHook(DPDiaAddressField, @selector(layout), (IMP)DPHost_layout);
+    if (objc_getClass(DPDiaTabPaneControls)) DPHook(DPDiaTabPaneControls, @selector(layout), (IMP)DPHost_layout);
     DPHook(DPDiaSettingsHeader, @selector(layout), (IMP)DPSettingsHeader_layout);
     DPHook(DPDiaPlaceholderText, @selector(placeholderAttributedString), (IMP)DPPlaceholder_get);
     DPHook(DPDiaChatSidebar, @selector(viewWillLayout), (IMP)DPChatSidebar_viewWillLayout);
     DPInstallAIRows();
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
-        return DPTurnOffAI.on && !DPShortcutRecording() && DPIsAIShortcut(event) ? nil : event;
-    }];
+    DPSyncAIMonitor();
     DPOnLaunch(^{ DPTrackMenu(NSApp.mainMenu); });
 }
 
 static void DPApplyTurnOffAI(DPPatch *patch) {
     DPApplyHides(patch);
+    DPAIShortcuts = nil;
+    DPSyncAIMonitor();
     for (NSMenuItem *item in DPAIItems.allObjects) DPTrack(item);
     for (NSTextView *view in DPPlaceholderViews.allObjects) view.needsDisplay = YES;
-    for (NSView *section in DPMorningBriefs.allObjects) section.hidden = patch->on;
+    for (NSView *section in DPMorningBriefs.allObjects) DPHideBrief(section);
     for (NSViewController *sidebar in DPChatSidebars.allObjects) DPCloseChat(sidebar);
     DPApplyAIRows();
+    if (patch->on) DPDismissConnectAppPrompts();
     DPOfferRelaunch(patch);
+}
+
+static NSString *DPVerifyTurnOffAI(DPPatch *patch) {
+    NSString *err = DPVerifyHides(patch);
+    if (err) return err;
+    for (NSMenuItem *item in DPAIItems.allObjects) {
+        BOOL ok = patch->on ? item.hidden : (item.hidden == [DPGet(item, &DPDiaHiddenKey) boolValue]);
+        if (!ok) return patch->on ? @"AI menu item still shows" : @"AI menu item still hidden";
+    }
+    for (NSView *section in DPMorningBriefs.allObjects) {
+        BOOL ok = patch->on ? section.hidden : !DPGet(section, &DPBriefHiddenKey);
+        if (!ok) return patch->on ? @"Morning Brief section still shows" : @"Morning Brief section still hidden";
+    }
+    return nil;
 }
 
 DP_PATCH(DPTurnOffAI) {
@@ -166,10 +274,12 @@ DP_PATCH(DPTurnOffAI) {
     .order = 95,
     .section = @"AI",
     .title = @"Turn Off AI",
-    .detail = @"Turn off every AI feature in Dia: chat and its buttons, menus and shortcuts, Skills, Ask Dia, Morning Brief, and Settings' Apps and Skills. After a relaunch, Dia can't reach its AI servers either. To send questions to search, set Address Bar to Prefer Search Engine in Advanced.",
+    .detail = @"Turn off every AI feature in Dia: chat and its buttons, menus and shortcuts, Skills, Ask Dia, Morning Brief, and Settings’ Apps and Skills. After a relaunch, Dia can’t reach its AI servers either. To send questions to search, set Address Bar to Prefer Search Engine in Advanced.",
     .symbol = @"bubble.left.and.exclamationmark.bubble.right.fill bubble.left.fill",
     .tint = @"systemPurpleColor",
     .hides = DPIsAIView,
+    .relaunch = YES,
     .install = DPInstallTurnOffAI,
     .apply = DPApplyTurnOffAI,
+    .verify = DPVerifyTurnOffAI,
 };

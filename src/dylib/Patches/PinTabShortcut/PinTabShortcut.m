@@ -1,18 +1,18 @@
 #import "StdPatch/StdPatch.h"
+#import "Patches/CommandBar/Tabs.h"
+#import "Patches/PinnedTabCloseButton/PinnedTabs.h"
+#import "Patches/UnloadTab/Pages.h"
 
 extern DPPatch DPPinTabShortcut;
 
 static NSDictionary *DPDefaultPinShortcut(void) { return @{ @"keyCode" : @2, @"modifiers" : @(NSEventModifierFlagCommand), @"key" : @"D" }; }
 
-static id DPTabState(NSView *tab) { return DPSwiftValue(DPSwiftValue(DPSwiftValue(tab, @"viewModel"), @"stateSubject"), @"currentValue"); }
-
-// selectionStyle is nil on an unselected pinned tab, "none" on other unselected tabs, above/below beside the selection.
 static BOOL DPTabSelected(NSView *tab) {
     NSString *style = [[DPSwiftValue(DPTabState(tab), @"selectionStyle") description] lowercaseString];
     return style && ![style containsString:@"none"] && ![style containsString:@"above"] && ![style containsString:@"below"];
 }
 
-// The list keeps hidden cells it isn't showing, but a collapsed sidebar or an auto-hidden tab strip still counts.
+// Skip recycled hidden cells, but allow collapsed sidebars and auto-hidden strips.
 static BOOL DPTabShown(NSView *tab) {
     for (NSView *view = tab; view && ![view isKindOfClass:NSCollectionView.class] && !DPIsKind(view, DPDiaTabStrip); view = view.superview)
         if (view.hidden) return NO;
@@ -21,7 +21,6 @@ static BOOL DPTabShown(NSView *tab) {
 
 static NSMenuItem *DPShownItem(NSMenuItem *item) { return item && !item.hidden && item.enabled ? item : nil; }
 
-// Pin as Tab and Unpin are at the top of the menu, so an item of the same name in a submenu isn't taken for them.
 static NSMenuItem *DPPinItem(NSMenu *menu) {
     return DPShownItem([menu itemWithTitle:@"Pin as Tab"]) ?: DPShownItem([menu itemWithTitle:@"Unpin"]);
 }
@@ -35,34 +34,48 @@ static NSMenuItem *DPFindShownItem(NSMenu *menu, NSString *title) {
     return nil;
 }
 
-// An item only points to its menu weakly, so whoever finds it holds the menu with DPHeld until it has run.
 #define DPHeld __attribute__((objc_precise_lifetime))
 static void DPRunItem(NSMenuItem *item) { [item.menu performActionForItemAtIndex:[item.menu indexOfItem:item]]; }
 
-// The page a tab shows, or nil when it shows more than one.
-static NSURL *DPTabURL(NSView *tab) {
-    NSDictionary *views = DPSwiftValue(tab, @"contentViews");
-    if (views.count != 1) return nil;
-    return DPSwiftValue(DPSwiftValue(DPSwiftValue(views.allValues.firstObject, @"viewModel"), @"delegate"), @"webContentURL");
+static id DPContentController(NSView *contentView) {
+    return DPViewModelDelegate(contentView) ?: DPSwiftValue(DPSwiftValue(contentView, @"viewModel"), @"delegate");
 }
 
-static NSArray<NSView *> *DPShownTabs(NSWindow *window) {
-    NSMutableArray<NSView *> *tabs = [NSMutableArray array];
-    for (NSView *tab in DPFindViews(DPDiaTabView))
-        if ((!window || tab.window == window) && DPTabShown(tab)) [tabs addObject:tab];
-    return tabs;
+static NSURL *DPTabURL(NSView *tab) {
+    NSDictionary *views = DPSwiftValue(tab, @"contentViews");
+    if ([views isKindOfClass:NSDictionary.class]) {
+        if (views.count > 1) return nil;
+        if (views.count == 1) {
+            NSView *contentView = views.allValues.firstObject;
+            id controller = DPContentController(contentView);
+            id url = DPSwiftValue(controller, @"webContentURL");
+            if ([url isKindOfClass:NSURL.class]) return url;
+            id attributes = DPAttributes(contentView);
+            id active = attributes ? DPSwiftValue(attributes, @"active") : nil;
+            url = active ? DPSwiftValue(active, @"url") : nil;
+            if ([url isKindOfClass:NSURL.class]) return url;
+            NSString *tabID = DPUUIDsIn([DPSwiftValue(controller, @"tabID") description]).firstObject
+                ?: DPUUIDsIn([DPSwiftValue(DPSwiftValue(tab, @"viewModel"), @"tabID") description]).firstObject;
+            if (tabID && tab.window) return DPScriptTabURL(tab.window, tabID);
+            return nil;
+        }
+    }
+    id vm = DPSwiftValue(tab, @"viewModel");
+    id state = DPSwiftValue(DPSwiftValue(vm, @"stateSubject"), @"currentValue");
+    if (DPUUIDsIn([DPSwiftValue(state, @"contentIDs") description]).count != 1) return nil;
+    NSString *tabID = DPUUIDsIn([DPSwiftValue(vm, @"tabID") description]).firstObject;
+    return tabID && tab.window ? DPScriptTabURL(tab.window, tabID) : nil;
 }
 
 static NSView *DPSelectedTab(NSWindow *window) {
-    for (NSView *tab in DPShownTabs(window))
-        if (DPTabSelected(tab)) return tab;
+    for (NSView *tab in DPFindViews(DPDiaTabView))
+        if (tab.window == window && DPTabShown(tab) && DPTabSelected(tab)) return tab;
     return nil;
 }
 
-// Dia keeps the URL a tab was first pinned at through Unpin, and Pin as Tab doesn't replace it, so a tab pinned again
-// went back to that page when closed. Once the tab is among the pinned ones, the page it's on becomes its pinned URL.
-// Only while it's still on the page it was pinned at, so a tab selected meanwhile keeps its own.
+// Pin as Tab reuses a tab's first-ever pinned URL; replace it with the current page once pinned.
 static void DPPinCurrentURL(NSWindow *window, NSURL *url, int tries) {
+    if (!DPPinTabShortcut.on) return;
     NSView *tab = DPSelectedTab(window);
     DPHeld NSMenu *menu = tab && [DPTabURL(tab) isEqual:url] ? DPTabContextMenu(tab) : nil;
     if (DPShownItem([menu itemWithTitle:@"Unpin"])) {
@@ -93,21 +106,38 @@ static void DPInstallPinTabShortcut(void) {
 }
 
 static NSString *DPVerifyPinTabShortcut(DPPatch *patch) {
-    NSArray<NSView *> *tabs = DPShownTabs(nil);
-    if (!patch->on || !tabs.count) return nil;
-    for (NSView *tab in tabs)
-        if (DPPinItem(DPTabContextMenu(tab))) return nil;
-    return @"no tab's menu has Pin as Tab or Unpin";
+    if (!patch->on) return nil;
+    BOOL any = NO, hasPinItem = NO;
+    for (NSView *tab in DPFindViews(DPDiaTabView)) {
+        if (!DPTabShown(tab)) continue;
+        any = YES;
+        if (!hasPinItem && DPPinItem(DPTabContextMenu(tab))) hasPinItem = YES;
+        NSDictionary *views = DPSwiftValue(tab, @"contentViews");
+        if (![views isKindOfClass:NSDictionary.class] || views.count != 1) continue;
+        NSView *contentView = views.allValues.firstObject;
+        id controller = DPContentController(contentView);
+        if (!controller) continue;
+        BOOL hasWebURL = DPIvar(controller, "webContentURL") || [controller respondsToSelector:NSSelectorFromString(@"webContentURL")];
+        BOOL hasAttrs = DPIvar(controller, "attributesController") || [controller respondsToSelector:NSSelectorFromString(@"attributesController")];
+        if (!hasWebURL && !hasAttrs && !DPTabURL(tab)) return @"can't read a tab's URL";
+        if (DPTabSelected(tab)) {
+            NSString *tabID = DPUUIDsIn([DPSwiftValue(controller, @"tabID") description]).firstObject;
+            NSURL *scriptURL = tabID && tab.window ? DPScriptTabURL(tab.window, tabID) : nil;
+            if ([scriptURL.scheme hasPrefix:@"http"] && !DPTabURL(tab)) return @"can't read the selected tab's URL";
+        }
+    }
+    return any && !hasPinItem ? @"no tab's menu has Pin as Tab or Unpin" : nil;
 }
 
 DP_PATCH(DPPinTabShortcut) {
     .key = @"pinTabShortcut",
-    .order = 86,
+    .order = 83,
     .title = @"Pin Tab Shortcut",
     .detail = @"Press a shortcut, ⌘D unless you set another, to move the tab you’re on to the bottom of your pinned tabs, as in Arc. Press it on a pinned tab to unpin it.",
     .symbol = @"pin.fill",
-    .tint = @"systemPinkColor",
-    .section = @"Tabs",
+    .tint = @"systemTealColor",
+    .section = @"Sidebar & Tab Bar",
+    .group = @"pinnedTabs",
     .classes = DPClasses(DPDiaTabView),
     .shortcut = @"pinTabShortcutKey",
     .defaultShortcut = DPDefaultPinShortcut,

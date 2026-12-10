@@ -1,7 +1,5 @@
 #import "Patches/CommandBar/HideTab.h"
 
-// The sidebar's list names each row, a tab's as "….tab(<tab ID>)".
-
 NSString *DPRowName(NSCollectionView *list, NSIndexPath *path) {
     Ivar implVar = list.dataSource ? class_getInstanceVariable(object_getClass(list.dataSource), "_impl") : NULL;
     id impl = implVar ? object_getIvar(list.dataSource, implVar) : nil;
@@ -14,26 +12,51 @@ NSString *DPTabIn(NSString *rowName) {
     return tab.location == NSNotFound ? nil : DPUUIDsIn([rowName substringFromIndex:tab.location]).firstObject;
 }
 
+static void DPEachRow(NSCollectionView *list, void (^visit)(NSString *name, BOOL *stop)) {
+    BOOL stop = NO;
+    for (NSInteger section = 0; section < list.numberOfSections && !stop; section++)
+        for (NSInteger item = 0, count = [list numberOfItemsInSection:section]; item < count && !stop; item++)
+            visit(DPRowName(list, [NSIndexPath indexPathForItem:item inSection:section]), &stop);
+}
+
 NSArray<NSString *> *DPListedTabs(NSWindow *window) {
     NSMutableArray *tabs = [NSMutableArray array];
-    for (NSCollectionView *list in DPFindViews(DPDiaTabListCollection))
-        for (NSInteger section = 0; (!window || list.window == window) && section < list.numberOfSections; section++)
-            for (NSInteger item = 0; item < [list numberOfItemsInSection:section]; item++)
-                [tabs addObject:DPTabIn(DPRowName(list, [NSIndexPath indexPathForItem:item inSection:section])) ?: @""];
+    for (NSCollectionView *list in DPFindViews(DPDiaTabListCollection)) {
+        if (window && list.window != window) continue;
+        DPEachRow(list, ^(NSString *name, BOOL *stop) { NSString *tab = DPTabIn(name); if (tab) [tabs addObject:tab]; });
+    }
     return tabs;
 }
 
-// An empty window's replacement tab is the only one it lists besides the pinned tabs, which sit above the pinned separator,
-// and the tab that is closing as it opens.
+static char DPListsKey;
+
+// A swipe between spaces shows two sidebar pages; only the one listing the tab is its space.
+BOOL DPListsTab(NSView *view, NSString *tabID) {
+    NSView *found = view;
+    while (found && !DPIsKind(found, DPDiaTabListCollection)) found = found.superview;
+    if (!found || !tabID) return found == nil;
+    NSCollectionView *list = (NSCollectionView *)found;
+    NSInteger count = 0;
+    for (NSInteger section = 0; section < list.numberOfSections; section++) count += [list numberOfItemsInSection:section];
+    NSArray *cached = DPGet(list, &DPListsKey);  // Asked for every row on every frame of a swipe.
+    if ([cached[0] isEqual:tabID] && [cached[1] integerValue] == count) return [cached[2] boolValue];
+    __block BOOL listed = NO;
+    DPEachRow(list, ^(NSString *name, BOOL *stop) { *stop = listed = [DPTabIn(name) isEqual:tabID]; });
+    DPSet(list, &DPListsKey, @[ tabID, @(count), @(listed) ]);
+    return listed;
+}
+
+// Pinned tabs sit above SectionID.pinned, so resetting regular there leaves only unpinned tabs.
 BOOL DPOnlyListedTab(NSString *tab, NSString *closing, NSWindow *window) {
     NSMutableArray<NSString *> *regular = [NSMutableArray array];
-    for (NSCollectionView *list in DPFindViews(DPDiaTabListCollection))
-        for (NSInteger section = 0; list.window == window && section < list.numberOfSections; section++)
-            for (NSInteger item = 0; item < [list numberOfItemsInSection:section]; item++) {
-                NSString *name = DPRowName(list, [NSIndexPath indexPathForItem:item inSection:section]);
-                if ([name containsString:@"SectionID.pinned"]) [regular removeAllObjects];
-                else if (DPTabIn(name) && ![DPTabIn(name) isEqual:closing]) [regular addObject:DPTabIn(name)];
-            }
+    for (NSCollectionView *list in DPFindViews(DPDiaTabListCollection)) {
+        if (list.window != window) continue;
+        DPEachRow(list, ^(NSString *name, BOOL *stop) {
+            if ([name containsString:@"SectionID.pinned"]) return [regular removeAllObjects];
+            NSString *rowTab = DPTabIn(name);
+            if (rowTab && ![rowTab isEqual:closing]) [regular addObject:rowTab];
+        });
+    }
     return !regular.count || (regular.count == 1 && [regular.firstObject isEqual:tab]);
 }
 
