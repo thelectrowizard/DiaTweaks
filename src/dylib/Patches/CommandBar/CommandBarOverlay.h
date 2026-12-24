@@ -15,7 +15,7 @@ extern DPPatch DPCommandBar, DPCommandBarKeepText;
 @property(copy) NSData *startPending;
 @property CGFloat collapsedHeight, collapsedWidth, extraHeight;
 @property CFTimeInterval sizedAt, listlessSince;
-@property BOOL picked, overBlank, passingThrough;
+@property BOOL picked, submitCheckScheduled, overBlank, passingThrough, inPlace, openingLayout;
 - (NSView *)viewUnder:(NSPoint)point;
 @end
 
@@ -72,7 +72,7 @@ void DPMakeBlank(NSView *page, NSString *tab, NSString *closing);
 NSMenuItem *DPMenuItemTitled(NSMenu *menu, NSString *title);
 void DPShowHiddenBars(void);
 BOOL DPHasStrip(NSWindow *window);
-void DPExpectLastTabReplacement(NSWindow *window);  // The next new tab page replaces a closing last tab, so it opens blank.
+BOOL DPInSplit(NSView *view);
 
 BOOL DPInTabLayout(NSView *view);
 NSEvent *DPTabLayoutMouseDown(DPCommandBarOverlay *overlay, NSEvent *event);
@@ -103,3 +103,5 @@ void DPNoteOpenTab(NSString *tabID, BOOL open);
 BOOL DPAdoptSpare(NSWindow *window, NSView *page);
 void DPWantSpare(void);
 void DPNotMakingSpare(void);
+BOOL DPBeginBarNavigation(NSWindow *window);
+void DPEndBarNavigation(NSWindow *window, BOOL allowSubmission);

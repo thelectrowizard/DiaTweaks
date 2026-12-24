@@ -3,6 +3,7 @@
 #import "Patches/CommandBar/CommandBarOverlay.h"
 #import "StdPatch/Hook.m"
 #import "StdPatch/Views.m"
+#import "runloop.h"
 
 static int hookCalls;
 static void DPCountedHookClass(Class cls, SEL sel, IMP replacement) {
@@ -540,7 +541,7 @@ static NSString *worldOrder(void) {
 }
 
 static void drain(NSTimeInterval seconds) {
-    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
+    DPDrainMainQueue(seconds);
 }
 
 static DPWorldTab *worldAdd(NSString *tabID, NSString *url) {

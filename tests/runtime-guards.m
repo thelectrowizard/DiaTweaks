@@ -280,7 +280,7 @@ int main(void) {
         for (int i = 0; i < 20; i++) [sidebarCtrl viewDidLayout];
         expect(DPMayAdjust(footer), @"20 off-tweak sidebar layouts do not exhaust DPMayAdjust(footer)");
 
-        expect(DPTabPlaces(@{ @1 : @"https://example.com" }) == nil, @"DPTabPlaces handles delegate without appleScriptWindows");
+        expect(DPTabPlaces(nil, @{ @1 : @"https://example.com" }) == nil, @"DPTabPlaces handles delegate without appleScriptWindows");
         DPRestorePlaces(nil, nil, @{ @"sessions" : @{}, @"order" : @[] });
         __block BOOL moveFailed = NO;
         DPMoveTab(nil, nil, nil, 0, nil, ^{ moveFailed = YES; });

@@ -5,6 +5,7 @@
 #define CHECK(condition, ...) do { if (!(condition)) { fprintf(stderr, "FAIL line %d: %s\n  ", __LINE__, #condition); fprintf(stderr, "" __VA_ARGS__); fputc('\n', stderr); exit(1); } } while (0)
 
 DPPatch DPTurnOffAI = { .key = @"turnOffAI" };
+DPPatch DPHideCommandBarChat = { .key = @"hideCommandBarChat" };
 static BOOL gThrow;
 static NSArray<NSString *> *gRows;
 static NSArray<NSString *> *gLongRows;
@@ -150,6 +151,15 @@ static void TestHiddenSuggestionsHeight(NSWindow *window) {
 
     DPTurnOffAI.on = NO;
     DPApplyAIRows();
+    DPHideCommandBarChat.on = YES;
+    DPApplyAIRows();
+    CHECK([table.hiddenRowIndexes containsIndex:0], "Hide Chat in Command Bar hides the chat row on its own");
+    CHECK(fabs(DPHiddenSuggestionsHeight(root) - 40) < 0.01,
+          "Hide Chat in Command Bar alone gives up the chat row's 40pt once: %f", DPHiddenSuggestionsHeight(root));
+    DPHideCommandBarChat.on = NO;
+    DPApplyAIRows();
+    CHECK(table.hiddenRowIndexes.count == 0, "turning Hide Chat in Command Bar off shows the chat row again");
+
     DPHideSetupSuggestions.on = YES;
     [root layoutSubtreeIfNeeded];
     [window layoutIfNeeded];

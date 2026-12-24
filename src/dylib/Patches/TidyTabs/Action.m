@@ -30,6 +30,11 @@ static NSArray<NSDictionary *> *DPTidyOps(NSArray *groups, NSArray<NSDictionary 
     return ops;
 }
 
+static void DPTidyRunOps(id delegate, id browser, NSArray<NSDictionary *> *ops, NSUInteger index, NSUInteger run, void (^done)(NSUInteger made)) {
+    if (index >= ops.count || run != DPTidyRun) return done(index);
+    DPRunOps(delegate, browser, @[ ops[index] ], 0, ^{ DPTidyRunOps(delegate, browser, ops, index + 1, run, done); });
+}
+
 static void DPTidyGroup(id browser, id delegate, NSArray<NSDictionary *> *tabs, NSUInteger run) {
     NSMutableArray *prompt = [NSMutableArray array];
     for (NSDictionary *tab in tabs) [prompt addObject:@{@"title": tab[@"title"], @"address": tab[@"address"]}];
@@ -43,12 +48,18 @@ static void DPTidyGroup(id browser, id delegate, NSArray<NSDictionary *> *tabs, 
         NSSet *idSet = [NSSet setWithArray:ids];
         NSMutableDictionary *urls = [NSMutableDictionary dictionary];
         for (NSDictionary *tab in tabs) if ([idSet containsObject:tab[@"session"]]) urls[tab[@"session"]] = tab[@"url"];
-        NSDictionary *places = DPTabPlaces(urls);
-        DPRunOps(delegate, browser, ops, 0, ^{
+        NSDictionary *places = DPTabPlaces(browser, urls);
+        DPTidyRunOps(delegate, browser, ops, 0, run, ^(NSUInteger made) {
             if (run == DPTidyRun) DPTidySetBusy(NO);
-            DPOfferUndo(delegate, browser, ids, places);
+            NSArray *ids = [[ops subarrayWithRange:NSMakeRange(0, made)] valueForKeyPath:@"@unionOfArrays.ids"];
+            if (ids.count) DPOfferUndo(delegate, browser, ids, places);
         });
     });
+}
+
+void DPTidyStop(void) {
+    DPTidyRun++;
+    if (DPTidyIsBusy()) DPTidySetBusy(NO);
 }
 
 void DPTidyTabsNow(NSWindow *window) {

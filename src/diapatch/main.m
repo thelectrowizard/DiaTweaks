@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <CommonCrypto/CommonDigest.h>
 #import "LaunchServices.h"
+#import "Quarantine.h"
 #import "Passkeys.h"
 #import "Passwords.h"
 #import "TweakPrefs.h"
@@ -28,6 +29,8 @@ static NSString *gHome, *gApp, *gCache, *gPristine, *gStaged, *gReady;
 static const char *gCommand;
 static FILE *gLog;
 static NSString *gFailure;
+// Set when the downloaded Dia itself can't be patched, not when something on this Mac got in the way.
+static BOOL gUnpatchable;
 
 static BOOL emit(FILE *out, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
 static BOOL emit(FILE *out, NSString *format, ...) {
@@ -50,6 +53,8 @@ static BOOL emit(FILE *out, NSString *format, ...) {
 #define note(...) emit(NULL, __VA_ARGS__)
 #define say(...) emit(stdout, __VA_ARGS__)
 #define fail(...) emit(stderr, __VA_ARGS__)
+// A failure that the same download would hit again.
+#define unpatchable(...) (gUnpatchable = YES, fail(__VA_ARGS__))
 
 static NSString *env(const char *name) {
     const char *value = getenv(name);
@@ -148,9 +153,12 @@ static int run(NSArray<NSString *> *argv, NSString **output) {
     NSPipe *pipe = NSPipe.pipe;
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
     task.standardOutput = task.standardError = pipe;
+    dispatch_semaphore_t exited = dispatch_semaphore_create(0);
+    // waitUntilExit polls, and returns about 65 ms after the child is gone.
+    task.terminationHandler = ^(NSTask *_) { dispatch_semaphore_signal(exited); };
     if (![task launchAndReturnError:NULL]) return -1;
     NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
-    [task waitUntilExit];
+    dispatch_semaphore_wait(exited, DISPATCH_TIME_FOREVER);
     if (output)
         *output = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
             ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding] ?: @"";
@@ -183,6 +191,12 @@ static BOOL clone(NSString *from, NSString *to) {
     BOOL copied = clonefile(from.fileSystemRepresentation, to.fileSystemRepresentation, 0) == 0
         || ((errno == EXDEV || errno == ENOTSUP) ? check(@[ @"/usr/bin/ditto", from, to ]) : fail(@"cannot clone %@: %s", from, strerror(errno)));
     return copied && check(@[ @"/usr/bin/xattr", @"-cr", to ]);
+}
+
+// Dia quarantines what it writes, so Gatekeeper would refuse the unnotarized diapatch it installs.
+static BOOL unquarantine(NSString *path) {
+    DPStripQuarantineTree(path);
+    return YES;
 }
 
 static int place(NSString *from, NSString *to) {
@@ -253,10 +267,14 @@ static BOOL claimsOfficial(NSString *app) {
 
 static BOOL verifyOfficial(NSString *app) {
     note(@"verifying %@", app);
-    return ([infoOf(app)[@"CFBundleIdentifier"] isEqual:@"company.thebrowser.dia"] || fail(@"%@ is not Dia", app))
-        && check(@[ @"/usr/bin/codesign", @"--verify", @"--deep", @"--strict", @"-R",
-                    @"=anchor apple generic and certificate leaf[subject.OU] = \"S6N382Y83G\"", app ])
-        && check(@[ @"/usr/sbin/spctl", @"--assess", @"--type", @"execute", app ]);
+    if (![infoOf(app)[@"CFBundleIdentifier"] isEqual:@"company.thebrowser.dia"]) return unpatchable(@"%@ is not Dia", app);
+    NSString *output;
+    int status = run(@[ @"/usr/bin/codesign", @"--verify", @"--deep", @"--strict", @"-R",
+                        @"=anchor apple generic and certificate leaf[subject.OU] = \"S6N382Y83G\"", app ], &output);
+    // 3 is codesign's "the requirement isn't met": someone else signed it. Its other failures can pass on a retry.
+    if (status == 3) gUnpatchable = YES;
+    if (status != 0) return fail(@"codesign failed (%d): %@", status, trimmed(output));
+    return check(@[ @"/usr/sbin/spctl", @"--assess", @"--type", @"execute", app ]);
 }
 
 static BOOL appRunning(void) {
@@ -286,7 +304,10 @@ static void waitForQuit(pid_t pid) {
     for (int i = 0; i < 240 && ((pid > 0 && kill(pid, 0) == 0) || appRunning()); i++) usleep(250000);
 }
 
-static BOOL malformed(NSString *path) { return fail(@"%@ has malformed load commands", path); }
+// Dia can cancel its own quit (a page's "Leave site?" prompt), and then nothing may change under it.
+static BOOL quitCancelled(pid_t pid) { return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM); }
+
+static BOOL malformed(NSString *path) { return unpatchable(@"%@ has malformed load commands", path); }
 
 static int writeAt(int fd, const void *bytes, size_t size, off_t offset) {
     ssize_t written = pwrite(fd, bytes, size, offset);
@@ -296,7 +317,7 @@ static int writeAt(int fd, const void *bytes, size_t size, off_t offset) {
 static BOOL addLoadCommand(NSString *path, NSString *dylib) {
     struct stat st;
     if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode))
-        return fail(@"%@ is not a regular file", path);
+        return unpatchable(@"%@ is not a regular file", path);
     const char *name = dylib.fileSystemRepresentation;
     size_t nameLen = strlen(name);
     uint32_t size = (uint32_t)(sizeof(struct dylib_command) + nameLen + 8) & ~7u;
@@ -308,7 +329,7 @@ static BOOL addLoadCommand(NSString *path, NSString *dylib) {
         const uint8_t *bytes = data.bytes;
         const struct mach_header_64 *header = data.bytes;
         if (data.length < sizeof *header || header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64)
-            return fail(@"DiaTweaks requires Apple Silicon (arm64 Dia.app), and %@ isn't a thin arm64 executable", path);
+            return unpatchable(@"DiaTweaks requires Apple Silicon (arm64 Dia.app), and %@ isn't a thin arm64 executable", path);
         end = sizeof *header + (uint64_t)header->sizeofcmds;
         uint64_t firstSection = data.length;
         if (end > data.length) return malformed(path);
@@ -345,7 +366,7 @@ static BOOL addLoadCommand(NSString *path, NSString *dylib) {
         if (alreadyLoaded) return YES;
         BOOL room = header->ncmds < UINT32_MAX && header->sizeofcmds <= UINT32_MAX - size && end + size <= firstSection;
         for (uint64_t i = end; room && i < end + size; i++) room = !bytes[i];
-        if (!room) return fail(@"%@ has no room for another load command", path);
+        if (!room) return unpatchable(@"%@ has no room for another load command", path);
         counts[0] = header->ncmds + 1;
         counts[1] = header->sizeofcmds + size;
     }
@@ -377,6 +398,7 @@ static BOOL configureInfo(NSString *app) {
     NSURL *url = [NSURL fileURLWithPath:[app stringByAppendingPathComponent:@"Contents/Info.plist"]];
     NSError *error;
     NSMutableDictionary *info = [[NSMutableDictionary alloc] initWithContentsOfURL:url error:&error];
+    if (!info) return unpatchable(@"cannot read %@: %@", url.path, error.localizedDescription);
     info[@"SUEnableAutomaticChecks"] = info[@"SUAutomaticallyUpdate"] = @NO;
     info[@"DiaPatches"] = @YES;
     [info removeObjectForKey:@"SUFeedURL"];
@@ -479,8 +501,31 @@ static BOOL stagedReady(void) {
 
 static BOOL unstage(void) { return discard(gStaged) && removeTree(gReady); }
 
+// Spotlight lists apps in any folder it indexes, and macOS then offers them as default browsers, even once Dia is deleted.
+// It skips folders named .noindex. The old name stays as a link, for the dylib and other versions of diapatch.
+static void hideFromSpotlight(NSString *name) {
+    NSString *folder = inHome(name), *hidden = [folder stringByAppendingString:@".noindex"];
+    NSString *target = [NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:folder error:NULL];
+    if (target && ![target isEqual:hidden.lastPathComponent]) return;
+    if (!target && exists(folder)) {
+        for (NSString *app in @[ @"Dia.app", @"Headless.app" ]) DPForgetApp([folder stringByAppendingPathComponent:app]);
+        if (!discard(hidden)) return;
+        if (rename(folder.fileSystemRepresentation, hidden.fileSystemRepresentation) != 0) {
+            note(@"cannot hide %@ from Spotlight: %s", folder, strerror(errno));
+            return;
+        }
+    }
+    if (!makeDir(hidden) || target) return;
+    if (symlink(hidden.lastPathComponent.fileSystemRepresentation, folder.fileSystemRepresentation) != 0) note(@"cannot link %@: %s", folder, strerror(errno));
+}
+
+static void hideCopies(void) {
+    for (NSString *name in @[ @"pristine", @"staged" ]) hideFromSpotlight(name);
+}
+
 static BOOL switchIcon(void) {
     NSString *problem = DPSwitchIcon(gApp, gHome);
+    if (isPatched(gApp)) unquarantine(gApp);  // under Dia, the icon files and the new signature are written quarantined
     return !problem || fail(@"%@", problem);
 }
 
@@ -499,7 +544,9 @@ static BOOL build(NSString *source) {
     BOOL ok = removeTree(work) && makeDir(gStaged.stringByDeletingLastPathComponent) && clone(source, work)
         && addLoadCommand([contents stringByAppendingPathComponent:[@"MacOS" stringByAppendingPathComponent:executable]], dylib)
         && configureInfo(work) && removeTree([contents stringByAppendingPathComponent:@"embedded.provisionprofile"])
-        && noteIcon(DPPrepareIcons(work, gApp, gHome)) && noteIcon(DPPrepareBriefLanguage(work, gHome)) && sign(work) && moveBundle(work, gStaged) && (DPForgetApp(gStaged), YES)
+        && noteIcon(DPPrepareIcons(work, gApp, gHome)) && noteIcon(DPPrepareBriefLanguage(work, gHome)) && sign(work)
+        // Under Dia, what this patches and codesign rewrites is quarantined again, so Gatekeeper would block the patched Dia.
+        && unquarantine(work) && moveBundle(work, gStaged) && (DPForgetApp(gStaged), YES)
         && ([stagedID() writeToFile:gReady atomically:YES encoding:NSUTF8StringEncoding error:NULL] || fail(@"cannot write %@", gReady));
     if (!ok) removeTree(work);
     return ok;
@@ -584,6 +631,8 @@ static NSString *diaFeed(void) {
 
 // Settings asks about updates every time it opens, and `diatweaks update-dia` asks twice in a row.
 static const NSTimeInterval kFeedCacheAge = 300;
+// A check someone asked for (update, self-update, check --fresh) always asks again; the saved answer is for Dia's own background checks.
+static BOOL gFresh;
 
 static NSString *feedCachePath(void) { return [gCache stringByAppendingPathComponent:@"feed.plist"]; }
 
@@ -592,7 +641,7 @@ static NSString *cachedFeed(NSString *url) {
     NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:feedCachePath()];
     NSDate *savedAt = saved[@"saved"];
     if (![saved[@"url"] isEqual:url] || ![saved[@"text"] isKindOfClass:NSString.class] || ![savedAt isKindOfClass:NSDate.class]) return nil;
-    return -savedAt.timeIntervalSinceNow < kFeedCacheAge ? saved[@"text"] : nil;
+    return !gFresh && -savedAt.timeIntervalSinceNow < kFeedCacheAge ? saved[@"text"] : nil;
 }
 
 static void rememberFeed(NSString *url, NSString *text) {
@@ -651,7 +700,7 @@ static NSDictionary *cachedTweaks(NSString *key) {
     NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:tweaksCachePath()];
     NSDate *savedAt = saved[@"saved"];
     if (![saved[@"key"] isEqual:key] || ![saved[@"release"] isKindOfClass:NSDictionary.class] || ![savedAt isKindOfClass:NSDate.class]) return nil;
-    return -savedAt.timeIntervalSinceNow < kFeedCacheAge ? saved[@"release"] : nil;
+    return !gFresh && -savedAt.timeIntervalSinceNow < kFeedCacheAge ? saved[@"release"] : nil;
 }
 
 static void rememberTweaks(NSString *key, NSDictionary *release) {
@@ -853,8 +902,37 @@ static BOOL tweaksDiffer(NSDictionary *latest) {
 
 static BOOL tweaksAvailable(NSDictionary *latest) { return tweaksDiffer(latest) && !sourceNotOlder(latest); }
 
-// Dia quarantines what it writes, so Gatekeeper would refuse the unnotarized diapatch it installs.
-static BOOL unquarantine(NSString *path) { return check(@[ @"/usr/bin/xattr", @"-dr", @"com.apple.quarantine", path ]); }
+// Quarantined files stop the dylib and the unnotarized binaries here from loading, and Dia from opening. Files come in
+// quarantined from a browser download or from anything written by a process Dia started, and codesign and ditto keep it.
+// Dia itself is only touched once it's the patched one: the official Dia is notarized, so the mark does no harm there.
+static BOOL quarantinedFiles(NSString **where) {
+    NSMutableArray<NSString *> *roots = [NSMutableArray arrayWithObject:gHome];
+    if (isPatched(gApp)) [roots addObject:gApp];
+    for (NSString *root in roots)
+        if (DPTreeHasQuarantine(root)) {
+            if (where) *where = root;
+            return YES;
+        }
+    return NO;
+}
+
+// The "Not Opened" alert for a marked DiaPatches.dylib has a Move to Bin button; this puts the dylib back.
+// A test DIAPATCH_HOME never reaches into the real Bin.
+static void restoreDylib(void) {
+    NSString *dylib = inHome(@DYLIB), *trash = env("DIAPATCH_TRASH") ?: (env("DIAPATCH_HOME") ? nil : [NSHomeDirectory() stringByAppendingPathComponent:@".Trash"]);
+    if (!exists(dylib) && trash && DPRestoreFromTrash(trash, dylib)) say(@"put DiaPatches.dylib back from the Bin");
+}
+
+static BOOL repairQuarantine(void) {
+    restoreDylib();
+    NSString *where;
+    if (!quarantinedFiles(&where)) return YES;
+    NSUInteger count = DPStripQuarantineTree(gHome);
+    if (isPatched(gApp)) count += DPStripQuarantineTree(gApp);
+    BOOL clean = !quarantinedFiles(&where);
+    say(@"%@ the macOS download mark from %lu files", clean ? @"removed" : @"removed some of", (unsigned long)count);
+    return clean || fail(@"macOS wouldn't let DiaTweaks clear the mark from %@; run: xattr -dr com.apple.quarantine \"%@\"", where, where);
+}
 
 static BOOL stageTweaks(void) {
     NSString *problem, *output;
@@ -918,6 +996,14 @@ static BOOL rebuildLocalTweaks(void) {
     return YES;
 }
 
+static void adoptOptionalTweaks(void) {
+    NSString *output = nil;
+    BOOL ok = run(@[ inHome(@"bin/diapatch"), @"local", @"adopt" ], &output) == 0;
+    NSString *text = trimmed(output);
+    if (ok && text.length) say(@"%@", text);
+    else if (!ok) note(@"couldn't move tweaks you had on to your local tweaks: %@", text.length ? text : @"run `diatweaks local available`");
+}
+
 static BOOL applyTweaks(void) {
     NSString *problem;
     NSDictionary *latest = stagedRelease() ? latestTweaks(15, &problem) : nil;
@@ -925,6 +1011,7 @@ static BOOL applyTweaks(void) {
     else if (tweaksAvailable(latest)) stageTweaks();
     NSString *tag = stagedRelease()[@"tag"];
     if (!tag) return removeTree(gStagedTweaks);
+    if (!repairQuarantine()) return NO;
     NSDictionary<NSString *, NSString *> *targets = tweaksTargets();
     removeRelay();
     BOOL ok = makeDir(inHome(@"bin"));
@@ -959,7 +1046,10 @@ static BOOL applyTweaks(void) {
     }
     ok = ok && moveBundle([gStagedTweaks stringByAppendingPathComponent:@"release.plist"], inHome(@"release.plist"));
     sigprocmask(SIG_SETMASK, &previous, NULL);
-    if (ok) rebuildLocalTweaks();
+    if (ok) {
+        adoptOptionalTweaks();
+        rebuildLocalTweaks();
+    }
     return ok && removeTree(gStagedTweaks) && say(@"installed DiaTweaks %@", tag);
 }
 
@@ -981,16 +1071,22 @@ static void forgetScreenRecordingIfResigned(NSString *before) {
 
 static BOOL apply(void) {
     if (!exists(gStaged)) return YES;
+    if (!repairQuarantine()) return NO;
     if (!stagedReady()) return unstage() && say(@"cleaned up an unfinished staged Dia update; run `diatweaks update` to stage it again");
     if (appRunning()) return fail(@"Dia is running; quit Dia, then run `diatweaks update-dia`");
     if (claimsOfficial(gApp) && ![buildOf(gApp) isEqual:buildOf(gPristine)])
         return unstage() && say(@"kept the official Dia %@ at %@; run `diapatch install` to patch it", versionOf(gApp), gApp);
     NSString *signature = signatureOf(gApp);
     if (!(moveBundle(gStaged, gApp) && removeTree(gReady))) return NO;
+    unquarantine(gApp);
     DPRegisterApp(gApp);
     if (!env("DIAPATCH_HOME")) DPMigratePrefs();
     forgetScreenRecordingIfResigned(signature);
-    return say(@"installed patched Dia %@ at %@", versionOf(gApp), gApp);
+    say(@"installed patched Dia %@ at %@", versionOf(gApp), gApp);
+    if (![signature isEqual:signatureOf(gApp)])
+        say(@"When Dia opens, macOS will ask for your Mac password so Dia can use \"Dia Safe Storage\", the key it encrypts your saved "
+            @"passwords and cookies with. DiaTweaks signed Dia on this Mac, so macOS checks once more: enter your password and click Always Allow.");
+    return YES;
 }
 
 static BOOL applyChosen(BOOL dia, BOOL tweaks) {
@@ -1011,6 +1107,7 @@ static BOOL install(BOOL relaunch) {
     if (!exists(gApp))
         return fail(@"Dia isn't installed in %@. Download it from https://www.diabrowser.com first.", env("DIAPATCH_APP") ?: @"/Applications or ~/Applications");
     if (!appMovable()) return NO;
+    if (!makeDir(gHome) || !repairQuarantine()) return NO;
     if (![gApp writeToFile:inHome(@"dia-app") atomically:YES encoding:NSUTF8StringEncoding error:NULL]) return fail(@"cannot save where Dia is installed");
     if (identity && ![identity writeToFile:inHome(@"identity") atomically:YES encoding:NSUTF8StringEncoding error:NULL])
         return fail(@"cannot save the signing identity");
@@ -1026,6 +1123,7 @@ static BOOL install(BOOL relaunch) {
     removeRelay();
     DPForgetApp(gPristine);
     if (!build(gPristine)) return NO;
+    adoptOptionalTweaks();
     if (appRunning() && relaunch) {
         run(@[ @"/usr/bin/osascript", @"-e", @"tell application id \"company.thebrowser.dia\" to quit" ], NULL);
         waitForQuit(0);
@@ -1070,11 +1168,12 @@ static BOOL update(void) {
         return fail(@"cannot download Dia %@: %@", release.version, offline(output));
     }
     gFailure = nil;
+    gUnpatchable = NO;
     BOOL unpacked = check(@[ @"/usr/bin/ditto", @"-x", @"-k", zip, work ]) && check(@[ @"/usr/bin/xattr", @"-cr", work ]);
-    BOOL official = unpacked && ([buildOf(app) isEqual:release.build] || fail(@"the download holds build %@, not %@", buildOf(app), release.build))
+    BOOL official = unpacked && ([buildOf(app) isEqual:release.build] || unpatchable(@"the download holds build %@, not %@", buildOf(app), release.build))
         && verifyOfficial(app);
     BOOL built = official && build(app);
-    if (unpacked && !built) rememberUnpatchable(release, official ? @"patch" : @"verify");
+    if (!built && gUnpatchable) rememberUnpatchable(release, official ? @"patch" : @"verify");
     BOOL ok = built && makeDir(gPristine.stringByDeletingLastPathComponent) && moveBundle(app, gPristine) && (DPForgetApp(gPristine), YES);
     removeTree(work);
     if (ok) removeTree(unpatchableFile());
@@ -1119,15 +1218,15 @@ static BOOL purge(void) {
         if (!removeTree(link)) return NO;
         say(@"deleted %@", link);
     }
-    for (NSString *name in @[ @"bin", @DYLIB, @"patches.json", @"release.plist", @"pristine", @"staged", @"identity", @"diapatch.log", @"diapatch.old.log", @"safe-mode.plist", @"paused",
-                              @".diatweaks.lock", @".incoming", @"icons", @"app-icons", @"passwords-helper", @"passwords.sock", @"onepassword.sock", @"passwords-launch",
-                              @"passkey-helper", @"passkey-helper.lock", @"passkeys-extension", @"unpatchable.plist",
+    for (NSString *name in @[ @"bin", @DYLIB, @"patches.json", @"release.plist", @"pristine", @"staged", @"pristine.noindex", @"staged.noindex", @"identity", @"diapatch.log", @"diapatch.old.log", @"safe-mode.plist", @"paused",
+                              @".diatweaks.lock", @".incoming", @".cache", @"icons", @"app-icons", @"passwords-helper", @"passwords.sock", @"onepassword.sock", @"passwords-launch",
+                              @"passkey-helper", @"passkey-helper.lock", @"passkeys-extension", @"unpatchable.plist", @"local-state.json",
                               @"methods.txt", @"views.txt", @"layout-loops.txt", @"source-dir", @"dia-app" ])
         if (!discard(inHome(name))) return NO;
     for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:gHome error:NULL])
         if (([name hasPrefix:@".update-"] || [name hasPrefix:@"little-dia-"]) && !removeTree(inHome(name))) return NO;
     removeSetAside();
-    for (NSString *name in @[ @"download", @"release", @"previews" ])
+    for (NSString *name in @[ @"download", @"release", @"previews", @"feed.plist", @"tweaks.plist", @"local" ])
         if (!removeTree([gCache stringByAppendingPathComponent:name])) return NO;
     rmdir(gCache.fileSystemRepresentation);
     BOOL keptLocal = exists(inHome(@"local"));
@@ -1159,8 +1258,10 @@ static BOOL uninstall(BOOL purgeFiles) {
 
 static BOOL localCommand(int argc, const char *argv[]) {
     NSString *dylib = inHome(@DYLIB);
+    restoreDylib();
     if (!exists(dylib)) return fail(@"%@ is missing; %@ to put it back", dylib, repairHint());
     setenv("DIAPATCH_LOCAL_BUILD", "1", 1);
+    unquarantine(dylib);  // macOS won't load a quarantined dylib
     void *handle = dlopen(dylib.fileSystemRepresentation, RTLD_NOW);
     int (*build)(int, const char *const *) = handle ? (int (*)(int, const char *const *))dlsym(handle, "DPLocalBuildCommand") : NULL;
     if (!build) return fail(@"DiaTweaks' local tweak engine didn't load; %@ to repair it (%s)", repairHint(), dlerror() ?: "");
@@ -1184,13 +1285,15 @@ static BOOL status(BOOL json) {
         @"feed" : release.version ?: NSNull.null,
         @"channel" : channel ?: @"stable",
         @"release" : installedRelease()[@"tag"] ?: NSNull.null,
+        @"quarantined" : @(quarantinedFiles(NULL)),
     };
     if (json) return printJSON(status);
-    for (NSString *key in @[ @"official", @"installed", @"patched", @"staged", @"feed", @"channel", @"release" ]) {
+    for (NSString *key in @[ @"official", @"installed", @"patched", @"staged", @"feed", @"channel", @"release", @"quarantined" ]) {
         id value = status[key];
-        if (value == NSNull.null) value = [key isEqualToString:@"feed"] ? problem : @"none";
+        if ([key isEqualToString:@"quarantined"]) value = [value boolValue] ? @"yes — run `diapatch repair`" : @"no";
+        else if (value == NSNull.null) value = [key isEqualToString:@"feed"] ? problem : @"none";
         else if ([key isEqualToString:@"patched"]) value = [value boolValue] ? @"yes" : @"no";
-        printf("%-10s%s\n", key.UTF8String, [value UTF8String]);
+        printf("%-12s%s\n", key.UTF8String, [value UTF8String]);
     }
     return YES;
 }
@@ -1242,10 +1345,12 @@ static const char kUsage[] =
     "                   install what's staged once PID and Dia have quit, then reopen Dia; --dia or --tweaks limits it,\n"
     "                   and only --tweaks installs a staged DiaTweaks release over a source build\n"
     "  check --json     what's installed, available and staged for Dia and DiaTweaks\n"
+    "  check --fresh    the same, without reusing an answer from the last 5 minutes\n"
+    "  repair           remove the macOS download mark (com.apple.quarantine) from DiaPatches' files and the patched Dia\n"
     "  set-icon         use the icon chosen in the App Icon tweak\n"
     "  uninstall [--wait PID] [--relaunch] [--purge]\n"
     "                   put the official Dia back; --purge also deletes DiaPatches' files and the diatweaks command\n"
-    "  status [--json]  official, installed, staged and offered versions, and the update channel\n"
+    "  status [--json]  official, installed, staged and offered versions, the update channel, and whether files carry the download mark\n"
     "  local [list|build [NAME...]|doctor]\n"
     "                   list, compile or check the tweaks in DiaPatches/local\n"
     "environment: DIAPATCH_IDENTITY (codesigning identity, remembered by install),\n"
@@ -1280,6 +1385,7 @@ static void capLog(void) {
 
 static BOOL runCommand(NSString *command, NSSet<NSString *> *flags) {
     if ([command isEqualToString:@"install"]) return install([flags containsObject:@"--relaunch"]);
+    if ([command isEqualToString:@"repair"]) return makeDir(gHome) && repairQuarantine();
     if ([command isEqualToString:@"set-icon"]) return switchIcon();
     if ([command isEqualToString:@"build"]) return appMovable() && build(gPristine) && say(@"staged patched Dia %@", versionOf(gStaged));
     if ([command isEqualToString:@"update"]) return update();
@@ -1291,6 +1397,7 @@ static BOOL runCommand(NSString *command, NSSet<NSString *> *flags) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (DPIsPasswordsHandoff(argc, argv)) return DPRunPasswordsHandoff();
+        if (DPIsPasswordsWatch(argc, argv)) return DPRunPasswordsWatch(argv);
         signal(SIGPIPE, SIG_IGN);
         gHome = (env("DIAPATCH_HOME") ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/DiaPatches"]).stringByStandardizingPath;
         gCache = (env("DIAPATCH_CACHE") ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/DiaPatches"]).stringByStandardizingPath;
@@ -1309,10 +1416,14 @@ int main(int argc, const char *argv[]) {
             fputs("Don't run diapatch with sudo — it manages your own Dia and settings. Run it as yourself.\n", stderr);
             return 1;
         }
-        if ([command isEqualToString:@"local"]) return localCommand(argc, argv) ? 0 : 1;
+        if ([command isEqualToString:@"local"]) {
+            // An update runs this from the new diapatch while it holds the lock, so existing installs change over right away.
+            if (argc > 2 && !strcmp(argv[2], "adopt")) hideCopies();
+            return localCommand(argc, argv) ? 0 : 1;
+        }
         NSArray<NSString *> *allowed = @{
-            @"install" : @[ @"--relaunch" ], @"build" : @[], @"set-icon" : @[], @"update" : @[], @"self-update" : @[], @"status" : @[ @"--json" ],
-            @"apply" : @[ @"--wait", @"--relaunch", @"--dia", @"--tweaks" ], @"check" : @[ @"--json" ], @"uninstall" : @[ @"--wait", @"--relaunch", @"--purge" ],
+            @"install" : @[ @"--relaunch" ], @"build" : @[], @"repair" : @[], @"set-icon" : @[], @"update" : @[], @"self-update" : @[], @"status" : @[ @"--json" ],
+            @"apply" : @[ @"--wait", @"--relaunch", @"--dia", @"--tweaks" ], @"check" : @[ @"--json", @"--fresh" ], @"uninstall" : @[ @"--wait", @"--relaunch", @"--purge" ],
         }[command];
         NSMutableSet<NSString *> *flags = [NSMutableSet set];
         pid_t pid = 0;
@@ -1327,6 +1438,7 @@ int main(int argc, const char *argv[]) {
             return help ? 0 : 2;
         }
         if (env("DIAPATCH_NO_RELAUNCH")) [flags removeObject:@"--relaunch"];
+        gFresh = [@[ @"update", @"self-update" ] containsObject:command] || [flags containsObject:@"--fresh"];
         if ([command isEqualToString:@"status"]) return status([flags containsObject:@"--json"]) ? 0 : 1;
         if ([command isEqualToString:@"check"]) return checkUpdates() ? 0 : 1;
 
@@ -1342,6 +1454,10 @@ int main(int argc, const char *argv[]) {
         }
         setvbuf(gLog, NULL, _IOLBF, 0);
         if (pid) waitForQuit(pid);
+        if (quitCancelled(pid)) {
+            fail(@"Dia didn't quit, so nothing was changed. Try again from Dia's Settings.");
+            return 1;
+        }
         if (flock(fileno(gLog), LOCK_EX | LOCK_NB) != 0) {
             if (errno == EWOULDBLOCK) say(@"waiting for another diapatch run to finish");
             while (flock(fileno(gLog), LOCK_EX) != 0 && errno == EINTR) {}
@@ -1349,6 +1465,7 @@ int main(int argc, const char *argv[]) {
         capLog();
         removeSetAside();
         emptyTrash();
+        hideCopies();
         BOOL ok = runCommand(command, flags);
         // open sometimes fails with -600 right after Dia quits itself.
         if ([flags containsObject:@"--relaunch"] && exists(gApp)) {

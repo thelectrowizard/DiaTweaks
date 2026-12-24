@@ -111,10 +111,11 @@ NSArray<NSView *> *DPFindViews(const char *className) { return DPViewsOfClass(cl
 NSArray<NSView *> *DPFindAllViews(const char *className) { return DPViewsOfClass(className, YES); }
 
 NSString *DPTabLayout(void) {
-    Class cls = DPClassNamed(DPDiaSidebarFooter);
-    if (cls)
-        for (NSWindow *window in NSApp.windows)
-            if (window.isVisible && DPFindView(window.contentView, ^BOOL(NSView *v) { return [v isKindOfClass:cls]; })) return @"vertical";
+    for (NSWindow *window in NSApp.windows)
+        if (window.isVisible && DPFindView(window.contentView, ^BOOL(NSView *v) {
+                return DPIsKind(v, DPDiaSidebarHeader) || DPIsKind(v, DPDiaSidebarFooter);
+            }))
+            return @"vertical";
     return @"horizontal";
 }
 
@@ -210,7 +211,8 @@ void *DPIvar(id object, const char *name) {
 @end
 
 id DPSwiftValue(id object, NSString *key) {
-    return [object respondsToSelector:@selector(safeSwiftValueForKey:)] ? [object safeSwiftValueForKey:key] : nil;
+    if (!object || !key || ![object respondsToSelector:@selector(safeSwiftValueForKey:)]) return nil;
+    @try { return [object safeSwiftValueForKey:key]; } @catch (NSException *exception) { return nil; }
 }
 
 NSMenu *DPTabContextMenu(NSView *tab) {
@@ -283,9 +285,10 @@ NSView *DPTabShowing(NSWindow *window, NSString *pageID, BOOL anyWindow) {
     return exact ?: selected;
 }
 
-const char *DPPeekHostViewName(void) { return objc_getClass(DPDiaPeekHostView160) ? DPDiaPeekHostView160 : DPDiaPeekHostView; }
+// Superview walks ask on every level, and on Dia before 1.60 the 1.60 name is missing, which objc_getClass looks for slowly each time.
+const char *DPPeekHostViewName(void) { return DPClassNamed(DPDiaPeekHostView160) ? DPDiaPeekHostView160 : DPDiaPeekHostView; }
 
-const char *DPPeekViewControllerName(void) { return objc_getClass(DPDiaPeekViewController160) ? DPDiaPeekViewController160 : DPDiaPeekViewController; }
+const char *DPPeekViewControllerName(void) { return DPClassNamed(DPDiaPeekViewController160) ? DPDiaPeekViewController160 : DPDiaPeekViewController; }
 
 static char DPPinnedRowKey;
 
@@ -425,9 +428,8 @@ void DPAssignSidebarRowFrame(NSView *row, NSRect dia, NSRect target, BOOL applyF
 }
 
 NSRect DPCorneredButtonsRow(NSView *row, NSView *lights, NSRect dia) {
-    if (!row || lights.superview != row || lights.hiddenOrHasHiddenAncestor || !row.window
-        || (row.window.styleMask & NSWindowStyleMaskFullScreen))
-        return dia;
+    // Full screen too: Auto-Hide Tabs shows the buttons there in the corner header, a few points below the toolbar.
+    if (!row || lights.superview != row || lights.hiddenOrHasHiddenAncestor || !row.window) return dia;
     NSRect old = row.frame, close = DPCloseButtonInWindow(lights);
     if (NSIsEmptyRect(close)) return dia;
     BOOL flipped = row.superview.isFlipped;

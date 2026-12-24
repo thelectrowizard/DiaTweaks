@@ -2,6 +2,7 @@
 #import <mach-o/fat.h>
 #import <mach-o/loader.h>
 #import <sys/stat.h>
+#import <sys/xattr.h>
 #import "IconCatalog.h"
 
 #define main diapatch_main
@@ -207,6 +208,11 @@ static void testFeedCache(NSString *dir) {
     rememberFeed(url, @"<rss/>");
     expect([cachedFeed(url) isEqual:@"<rss/>"], @"a feed is reused by the next status or update, not fetched twice");
     expect(!cachedFeed(@"https://example.com/release-candidate/BoostBrowser-updates.xml"), @"another channel isn't served the cached feed");
+    gFresh = YES;
+    expect(!cachedFeed(url), @"update, self-update and check --fresh fetch the feed again within 5 minutes");
+    rememberFeed(url, @"<rss version=\"2\"/>");
+    gFresh = NO;
+    expect([cachedFeed(url) isEqual:@"<rss version=\"2\"/>"], @"a fresh fetch replaces the saved feed for the next background check");
     [@{ @"url" : url, @"text" : @"<rss/>", @"saved" : [NSDate dateWithTimeIntervalSinceNow:-(kFeedCacheAge + 1)] }
         writeToFile:feedCachePath() atomically:YES];
     expect(!cachedFeed(url), @"an old feed is fetched again");
@@ -225,6 +231,9 @@ static void testTweaksCache(NSString *dir) {
     expect(!cachedTweaks(key), @"nothing is cached in tweaks.plist before the first check");
     rememberTweaks(key, release);
     expect([cachedTweaks(key) isEqual:release], @"tweaks.plist reuses a fresh release within 5 minutes");
+    gFresh = YES;
+    expect(!cachedTweaks(key), @"update, self-update and check --fresh ask for the latest release again within 5 minutes");
+    gFresh = NO;
     expect(!cachedTweaks(@"https://github.com/JaceThings/DiaTweaks/releases/latest?other"), @"another key isn't served the cached release");
     [@{ @"key" : key, @"release" : release, @"saved" : [NSDate dateWithTimeIntervalSinceNow:-(kFeedCacheAge + 1)] }
         writeToFile:tweaksCachePath() atomically:YES];
@@ -543,6 +552,77 @@ static void testRegistersAfterSwap(NSString *dir) {
     unsetenv("DIATWEAKS_DOMAIN");
 }
 
+static void testHidesCopiesFromSpotlight(NSString *dir) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *log = [dir stringByAppendingPathComponent:@"hide-lsregister.log"];
+    gHome = [dir stringByAppendingPathComponent:@"hide-home"];
+    NSString *link = inHome(@"pristine"), *hidden = inHome(@"pristine.noindex"), *app = [link stringByAppendingPathComponent:@"Dia.app"];
+    BOOL (^linked)(void) = ^{ return [[files destinationOfSymbolicLinkAtPath:link error:NULL] isEqual:@"pristine.noindex"]; };
+    setenv("DIAPATCH_LSREGISTER_LOG", log.fileSystemRepresentation, 1);
+
+    expect(makeDir(app), @"an older install's copy is made");
+    hideCopies();
+    expect(linked() && exists([hidden stringByAppendingPathComponent:@"Dia.app"]) && exists(app), @"the copy moves to a .noindex folder and its old path still works");
+    NSArray<NSString *> *expected = @[ [@"-u " stringByAppendingString:app], [@"-u " stringByAppendingString:[link stringByAppendingPathComponent:@"Headless.app"]] ];
+    expect([lsregisterCalls(log) isEqual:expected], @"Launch Services forgets the copy before it moves");
+
+    removeTree(log);
+    hideCopies();
+    expect(linked() && exists(app) && !exists(log), @"hiding it again changes nothing");
+
+    removeTree(link);
+    hideCopies();
+    expect(linked() && exists(app), @"a missing link comes back without losing the copy");
+
+    removeTree(hidden);
+    hideCopies();
+    expect(linked() && makeDir(app), @"a missing folder comes back, so a new copy can be kept");
+
+    removeTree(link);
+    expect(makeDir(inHome(@"elsewhere")) && [files createSymbolicLinkAtPath:link withDestinationPath:@"elsewhere" error:NULL], @"the copy is linked somewhere else");
+    hideCopies();
+    expect([[files destinationOfSymbolicLinkAtPath:link error:NULL] isEqual:@"elsewhere"], @"someone's own link is left alone");
+    unsetenv("DIAPATCH_LSREGISTER_LOG");
+}
+
+static void testRemembersOnlyUnpatchableBuilds(NSString *dir) {
+    gHome = [dir stringByAppendingPathComponent:@"unpatchable-home"];
+    gCache = [dir stringByAppendingPathComponent:@"unpatchable-cache"];
+    gApp = [dir stringByAppendingPathComponent:@"Unpatchable/Dia.app"];
+    gStaged = inHome(@"staged/Dia.app");
+    gReady = inHome(@"staged/ready");
+    NSString *source = [dir stringByAppendingPathComponent:@"Downloaded/Dia.app"], *program = [dir stringByAppendingPathComponent:@"program.c"];
+    NSString *executable = [dir stringByAppendingPathComponent:@"program"], *garbage = [dir stringByAppendingPathComponent:@"garbage"];
+    [@"int main(void) { return 0; }\n" writeToFile:program atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [@"not a Mach-O" writeToFile:garbage atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    BOOL ready = run(@[ @"/usr/bin/clang", @"-Wl,-headerpad,0x4000", @"-o", executable, program ], NULL) == 0 && makeDir(gHome)
+        && makeFakeDia(source, executable);
+    expect(ready, @"a stand-in download is made");
+    if (!ready) return;
+
+    gUnpatchable = NO;
+    expect(!build(source) && !gUnpatchable, @"a missing DiaPatches.dylib doesn't mark the build unpatchable");
+    [@"dylib" writeToFile:inHome(@DYLIB) atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    setenv("DIAPATCH_IDENTITY", "no such signing identity", 1);
+    expect(!build(source) && !gUnpatchable, @"a signing failure doesn't mark the build unpatchable");
+    unsetenv("DIAPATCH_IDENTITY");
+    expect(!verifyOfficial(source) && !gUnpatchable, @"a signature that can't be verified may verify on a retry");
+
+    removeTree(source);
+    expect(makeFakeDia(source, garbage), @"a download with a broken executable is made");
+    expect(!build(source) && gUnpatchable, @"a binary that can't be patched marks the build unpatchable");
+    gUnpatchable = NO;
+}
+
+static void testQuitCancelled(void) {
+    NSTask *dia = [NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@"/bin/sleep"] arguments:@[ @"30" ] error:NULL terminationHandler:nil];
+    expect(quitCancelled(dia.processIdentifier), @"a Dia that is still running after the wait counts as a cancelled quit");
+    [dia terminate];
+    [dia waitUntilExit];
+    expect(!quitCancelled(dia.processIdentifier), @"a Dia that quit doesn't");
+    expect(!quitCancelled(0), @"nor does a run that waited for no Dia");
+}
+
 static void testRootGuard(void) {
     unsetenv("DIAPATCH_ALLOW_ROOT");
     expect(refusesRoot(@"install", 0) && refusesRoot(@"apply", 0) && refusesRoot(@"local", 0), @"root can't change Dia or local tweaks");
@@ -658,6 +738,103 @@ static void testShield(void) {
     signal(SIGHUP, SIG_DFL);
 }
 
+static void markDownloaded(NSString *path) {
+    const char mark[] = "0083;5f5e1000;Safari;";
+    setxattr(path.fileSystemRepresentation, "com.apple.quarantine", mark, strlen(mark), 0, XATTR_NOFOLLOW);
+}
+
+static void testQuarantine(NSString *dir) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *tree = [dir stringByAppendingPathComponent:@"quarantine/DiaPatches"];
+    NSString *nested = [tree stringByAppendingPathComponent:@"bin/deep"];
+    [files createDirectoryAtPath:nested withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *dylib = [tree stringByAppendingPathComponent:@"DiaPatches.dylib"], *tool = [nested stringByAppendingPathComponent:@"diatweaks"];
+    NSString *link = [tree stringByAppendingPathComponent:@"link"], *outside = [dir stringByAppendingPathComponent:@"quarantine/outside"];
+    [@"x" writeToFile:dylib atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [@"x" writeToFile:tool atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [@"x" writeToFile:outside atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [files createSymbolicLinkAtPath:link withDestinationPath:outside error:NULL];
+    expect(!DPTreeHasQuarantine(tree), @"a clean tree has no download mark");
+    expect(DPStripQuarantineTree(tree) == 0, @"stripping a clean tree touches nothing");
+    markDownloaded(tool);
+    markDownloaded(nested);
+    markDownloaded(outside);
+    expect(DPHasQuarantine(tool) && DPTreeHasQuarantine(tree), @"a mark deep in the tree is found");
+    expect(DPStripQuarantineTree(tree) == 2, @"the marked file and folder are stripped");
+    expect(!DPHasQuarantine(tool) && !DPHasQuarantine(nested) && !DPTreeHasQuarantine(tree), @"the whole tree is clean afterwards");
+    expect(DPHasQuarantine(outside), @"a symlink isn't followed out of the tree");
+    markDownloaded(dylib);
+    expect(unquarantine(dylib) && !DPHasQuarantine(dylib), @"unquarantine clears a single file");
+    expect(unquarantine([dir stringByAppendingPathComponent:@"quarantine/missing"]), @"unquarantine ignores a missing path");
+
+    // diapatch repairs the DiaPatches folder and a patched Dia, and leaves the official Dia alone.
+    NSString *oldHome = gHome, *oldApp = gApp;
+    gHome = tree;
+    gApp = [dir stringByAppendingPathComponent:@"quarantine/Dia.app"];
+    NSString *contents = [gApp stringByAppendingPathComponent:@"Contents"], *executable = [contents stringByAppendingPathComponent:@"MacOS/Dia"];
+    [files createDirectoryAtPath:executable.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:NULL];
+    [@{ @"CFBundleExecutable" : @"Dia" } writeToFile:[contents stringByAppendingPathComponent:@"Info.plist"] atomically:YES];
+    [@"x" writeToFile:executable atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    markDownloaded(tool);
+    markDownloaded(executable);
+    expect(quarantinedFiles(NULL), @"a marked DiaPatches file is reported");
+    expect(repairQuarantine() && !DPHasQuarantine(tool), @"repair clears DiaPatches' files");
+    expect(DPHasQuarantine(executable) && !quarantinedFiles(NULL), @"the official Dia keeps its mark and isn't reported");
+    [@{ @"CFBundleExecutable" : @"Dia", @"DiaPatches" : @YES } writeToFile:[contents stringByAppendingPathComponent:@"Info.plist"] atomically:YES];
+    expect(quarantinedFiles(NULL), @"a marked patched Dia is reported");
+    expect(repairQuarantine() && !DPHasQuarantine(executable) && !quarantinedFiles(NULL), @"repair clears the patched Dia");
+    // The dylib the "Not Opened" alert moved to the Bin comes back, still marked, and then loses the mark.
+    NSString *bin = [dir stringByAppendingPathComponent:@"quarantine/Bin"];
+    [files createDirectoryAtPath:bin withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *trashed = [bin stringByAppendingPathComponent:@"DiaPatches 2.dylib"];
+    [@"x" writeToFile:trashed atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    markDownloaded(trashed);
+    [files removeItemAtPath:dylib error:NULL];
+    setenv("DIAPATCH_TRASH", bin.fileSystemRepresentation, 1);
+    expect(repairQuarantine() && exists(dylib) && !exists(trashed) && !DPHasQuarantine(dylib), @"repair restores DiaPatches.dylib from the Bin and clears its mark");
+    unsetenv("DIAPATCH_TRASH");
+    gHome = oldHome;
+    gApp = oldApp;
+}
+
+static void testPurgeRemovesCachesAndPreservesUserLocalTweaks(NSString *dir) {
+    void (^touch)(NSString *) = ^(NSString *path) {
+        makeDir(path.stringByDeletingLastPathComponent);
+        [@"x" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    };
+    NSString *oldHome = gHome, *oldCache = gCache;
+
+    gHome = [dir stringByAppendingPathComponent:@"purge-home"];
+    gCache = [dir stringByAppendingPathComponent:@"purge-cache"];
+    setenv("DIATWEAKS_LINK_DIR", [dir stringByAppendingPathComponent:@"purge-links"].fileSystemRepresentation, 1);
+
+    for (NSString *rel in @[ @DYLIB, @"local-state.json", @".cache/local/catalog.json", @".update-123/tmp", @"little-dia-abc/manifest.json" ])
+        touch(inHome(rel));
+    for (NSString *rel in @[ @"feed.plist", @"tweaks.plist", @"local/catalog.json", @"local/Foo.dylib", @"previews/a.mp4", @"download/x", @"release/y" ])
+        touch([gCache stringByAppendingPathComponent:rel]);
+
+    expect(purge(), @"purge succeeds when no user local tweaks exist");
+    expect(!exists(gCache), @"purge removes DiaPatches cache directory completely");
+    expect(!exists(gHome), @"purge removes DiaPatches home directory when no user local tweaks exist");
+
+    gHome = [dir stringByAppendingPathComponent:@"purge-home-local"];
+    gCache = [dir stringByAppendingPathComponent:@"purge-cache-local"];
+    touch(inHome(@"local/MyTweak.m"));
+    touch(inHome(@"local-state.json"));
+    for (NSString *rel in @[ @"feed.plist", @"tweaks.plist", @"local/MyTweak.dylib" ])
+        touch([gCache stringByAppendingPathComponent:rel]);
+
+    expect(purge(), @"purge succeeds when user local tweaks exist");
+    expect(!exists(gCache), @"purge removes DiaPatches cache directory even when user local tweaks exist");
+    expect(!exists(inHome(@"local-state.json")), @"purge removes generated local-state.json");
+    expect(exists(inHome(@"local/MyTweak.m")), @"purge preserves user local tweaks");
+
+    unsetenv("DIATWEAKS_LINK_DIR");
+    setenv("DIAPATCH_HOME", dir.fileSystemRepresentation, 1);
+    gHome = oldHome;
+    gCache = oldCache;
+}
+
 int main(void) {
     @autoreleasepool {
         gCommand = "test";
@@ -684,6 +861,11 @@ int main(void) {
         testShield();
         testRememberedDia(dir);
         testRegistersAfterSwap(dir);
+        testHidesCopiesFromSpotlight(dir);
+        testRemembersOnlyUnpatchableBuilds(dir);
+        testQuitCancelled();
+        testQuarantine(dir);
+        testPurgeRemovesCachesAndPreservesUserLocalTweaks(dir);
         removeTree(dir);
     }
     if (!gFailures) puts("all diapatch checks passed");

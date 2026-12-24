@@ -218,4 +218,17 @@ for installed in DiaPatches.dylib bin/diapatch bin/diatweaks; do
     expect "apply --tweaks from Dia leaves $installed unquarantined" sh -c "! xattr -p com.apple.quarantine '$temporary/quarantined-home/$installed' >/dev/null 2>&1"
 done
 
+# The same holds for the patched Dia that an update builds from Dia: its executable, Info.plist and icons are rewritten.
+pristine="$temporary/quarantined-home/pristine/Dia.app/Contents"
+mkdir -p "$pristine/MacOS" "$pristine/Resources"
+printf 'int main(void) { return 0; }\n' > "$temporary/stand-in.c"
+clang -Wl,-headerpad,0x1000 -o "$pristine/MacOS/Dia" "$temporary/stand-in.c"
+printf '<plist><dict><key>CFBundleExecutable</key><string>Dia</string><key>CFBundleIdentifier</key><string>company.thebrowser.dia</string><key>CFBundleVersion</key><string>200</string><key>CFBundleShortVersionString</key><string>2.0</string></dict></plist>' \
+    > "$pristine/Info.plist"
+DIAPATCH_HOME="$temporary/quarantined-home" DIAPATCH_CACHE="$temporary/quarantined-cache" DIAPATCH_APP="$temporary/none.app" \
+    DIAPATCH_IDENTITY="-" "$temporary/quarantined" "$diapatch" build >/dev/null || true
+built="$temporary/quarantined-home/staged/Dia.app"
+expect "build from Dia signs the patched Dia" codesign --verify --strict "$built"
+expect "build from Dia leaves the patched Dia unquarantined" sh -c "[ -d '$built' ] && [ -z \"\$(find '$built' -xattrname com.apple.quarantine)\" ]"
+
 [ "$failures" = 0 ]

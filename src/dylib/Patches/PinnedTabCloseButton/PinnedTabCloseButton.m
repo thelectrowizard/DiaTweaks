@@ -114,6 +114,8 @@ static BOOL DPCloseStatePointers(NSView *content, BOOL **hovered, BOOL **selecte
 }
 
 static void DPSyncContentCloseDisplay(NSView *content) {
+    // Every tab row's layout comes here; with the tweak off there's only something to do where it changed the mode.
+    if (!DPPinnedTabCloseButton.on && !DPGet(content, &DPDisplayModeKey)) return;
     NSView *tab = DPEnclosingTab(content);
     __attribute__((objc_precise_lifetime)) id controller = tab ? DPViewModelDelegate(tab) : nil;
     if (!controller || DPIvar(controller, "suppressesCloseButton")) return;
@@ -154,7 +156,7 @@ static void DPSyncHoverTracker(id tracker) {
     Class cls = objc_getClass(DPDiaTabContentView);
     if (!cls) return;
     DPFindView(tab, ^BOOL(NSView *content) {
-        if ([content isKindOfClass:cls]) {
+        if ([content isKindOfClass:cls] && (DPPinnedTabCloseButton.on || DPGet(content, &DPDisplayModeKey))) {
             BOOL *h = NULL, *s = NULL;
             uint8_t *m = NULL;
             BOOL hadKey = [DPGet(content, &DPDisplayModeKey) boolValue];

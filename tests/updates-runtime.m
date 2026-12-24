@@ -210,6 +210,14 @@ int main(void) {
         NSString *logAfterHandoff = [NSString stringWithContentsOfFile:logFile encoding:NSUTF8StringEncoding error:nil];
         expect([logAfterHandoff containsString:@"uninstall --wait"] && ![logAfterHandoff containsString:@"apply --wait"],
                @"DPInstallOnQuit and duplicate handoff do not spawn racing apply after DPHandOffAndQuit uninstall");
+        pumpUntil(^BOOL { return !DPHandedOff; }, 3);
+        expect(!DPHandedOff, @"a helper that ends while Dia is still running clears the handoff");
+        DPHandOffAndQuit(@[@"apply"]);
+        expect(DPTerminateCount == 2, @"a cancelled quit can be tried again");
+        pumpUntil(^BOOL { return !DPHandedOff; }, 3);
+
+        // Building suView started a check; if it is still running, the next check: joins it and gets the old stub's answer.
+        pumpUntil(^BOOL { return !updates.checking; }, 5);
 
         writeStubCLI(cli, @"#!/bin/sh\nprintf '{\"dia\":null,\"tweaks\":{\"installed\":\"v1.1.9\",\"latest\":\"v1.2.0\",\"size\":10,\"staged\":null,\"available\":true,\"releaseNotes\":\"\",\"error\":null}}'\n");
         checked = NO;
@@ -228,6 +236,24 @@ int main(void) {
         pumpUntil(^BOOL { return finished == 4; }, 5);
         NSString *checkLog = [NSString stringWithContentsOfFile:logFile encoding:NSUTF8StringEncoding error:nil];
         expect(finished == 4 && [checkLog componentsSeparatedByString:@"check --json"].count == 2, @"overlapping checks share one diapatch run and all hear back");
+        expect(![checkLog containsString:@"--fresh"], @"Dia's own checks may reuse the last few minutes' answer");
+
+        // Check for Updates and Check Now ask again; one asked during a background check waits for it, then runs fresh.
+        [@"" writeToFile:logFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        __block BOOL nowDone = NO;
+        [updates checkNow:^{ nowDone = YES; }];
+        pumpUntil(^BOOL { return nowDone; }, 5);
+        expect(nowDone && countInvocations(logFile, @"check --json --fresh") == 1, @"a check someone asked for passes --fresh");
+        [@"" writeToFile:logFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        __block BOOL backgroundDone = NO, laterDone = NO;
+        [updates check:^{ backgroundDone = YES; }];
+        [updates checkNow:^{ laterDone = YES; }];
+        pumpUntil(^BOOL { return laterDone; }, 5);
+        NSString *nowLog = [NSString stringWithContentsOfFile:logFile encoding:NSUTF8StringEncoding error:nil];
+        expect(backgroundDone && laterDone && countInvocations(logFile, @"check --json") == 2 && countInvocations(logFile, @"check --json --fresh") == 1
+                   && [nowLog rangeOfString:@"--fresh"].location > [nowLog rangeOfString:@"check --json"].location,
+               @"Check Now during a background check runs a fresh check after it");
+        pumpUntil(^BOOL { return !updates.checking; }, 5);
 
         // Home and the launch ask for a check, so mine respect Pause and never run twice a minute; Check Now never waits.
         writeStubCLI(cli, [NSString stringWithFormat:@"#!/bin/sh\necho \"$*\" >> \"%@\"\nsleep 0.1\nprintf '{\"dia\":null,\"tweaks\":{\"latest\":\"v1.2.0\",\"available\":true}}'\n", logFile]);

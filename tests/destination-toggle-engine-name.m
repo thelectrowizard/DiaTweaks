@@ -21,6 +21,9 @@
 @implementation ArcBrowserContext
 @end
 
+static NSMapTable<NSWindow *, id> *gBrowsers;
+static id gFocusedBrowser;
+
 @interface ArcBrowser : NSObject {
 @public
     __weak NSWindow *_window;
@@ -29,8 +32,13 @@
 - (void)setWindow:(NSWindow *)window;
 @end
 @implementation ArcBrowser
-- (void)setWindow:(NSWindow *)window { _window = window; }
+- (void)setWindow:(NSWindow *)window {
+    _window = window;
+    if (window) [gBrowsers setObject:self forKey:window];
+}
 @end
+
+id DPBrowserOfWindow(NSWindow *window) { return gFocusedBrowser ?: [gBrowsers objectForKey:window]; }
 
 @interface _TtC13NavigationBar13ToggleControl : NSControl
 @property (strong) NSTextField *titleField;
@@ -141,6 +149,7 @@ static NSMenu *DPMenu(NSMenuItem **chatOut, NSMenuItem **googleOut) {
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        gBrowsers = [NSMapTable weakToWeakObjectsMapTable];
         DPDestinationToggleEngineName.install();
 
         // Dia's Settings window is first in NSApp.windows and has no toggle: the sweep must survive it.
@@ -202,6 +211,14 @@ int main(void) {
         checkText("second profile follows its engine", otherToggle.titleField, @"Startpage");
         checkText("first profile is unaffected", toggle.titleField, @"Kagi");
 
+        DPTestWindow *shared = DPWindow();
+        ArcBrowser *focusedBrowser = DPBrowser(shared, @"Kagi");
+        ArcBrowser *laterBrowser = DPBrowser(shared, @"DuckDuckGo");
+        gFocusedBrowser = focusedBrowser;
+        check("two browsers on one window use the focused profile", [DPEngineNameForWindow(shared) isEqualToString:@"Kagi"]);
+        gFocusedBrowser = nil;
+        (void)laterBrowser;
+
         DPEngineOf(browser).name = @"Ecosia";
         [field layout];
         checkText("engine change lands", toggle.titleField, @"Ecosia");
@@ -225,14 +242,14 @@ int main(void) {
         [field layout];
         checkText("the next turn relabels again", toggle.titleField, @"Ecosia");
 
-        // The dropdown's content sits in a child window, so the engine resolves through parentWindow: the child is never in DPBrowsers.
+        // The dropdown's content sits in a child window, so the engine resolves through parentWindow: the child is never in gBrowsers.
         NSTextField *chatRow, *googleRow;
         NSWindow *child;
         NSPopover *dropdown = DPDropdown(window, &chatRow, &googleRow, &child);
         NSView *content = dropdown.contentViewController.view;
         check("popover content is in its own window", content.window == child);
         check("that window is a child of the browser window", child.parentWindow == window);
-        check("the child window is not the browser's", [DPBrowsers objectForKey:child] == nil);
+        check("the child window is not the browser's", [gBrowsers objectForKey:child] == nil);
         check("engine resolves through the child window", [DPEngineNameForWindow(child) isEqualToString:@"Ecosia"]);
         DPApplyEngineNameToView(content, nil);
         checkText("Chat row untouched", chatRow, @"Chat");
@@ -271,6 +288,18 @@ int main(void) {
         DPDestinationToggleEngineName.on = YES;
         DPApplyMenu(menu, toggle);
         check("Google item renamed again", [googleItem.title isEqualToString:@"Kagi"]);
+        DPEngineOf(browser).name = @"Ecosia";
+
+        // A kept NSMenu is not a view, so the sweep can't reach it: turning the tweak off must still restore it on its next open.
+        DPDestinationToggleEngineName.on = YES;
+        DPEngineOf(browser).name = @"Kagi";
+        DPApplyMenu(menu, toggle);
+        check("menu still shows Kagi while the tweak is on", [googleItem.title isEqualToString:@"Kagi"]);
+        DPDestinationToggleEngineName.on = NO;
+        DPApplyEngineNameToWindows();
+        DPApplyMenu(menu, toggle);
+        check("turning the tweak off restores a kept menu", [googleItem.title isEqualToString:@"Google"]);
+        DPDestinationToggleEngineName.on = YES;
         DPEngineOf(browser).name = @"Ecosia";
 
         NSMenuItem *outsideChat, *outsideGoogle;
@@ -322,6 +351,24 @@ int main(void) {
         check("accessibility label restored", [toggle.accessibilityLabel isEqualToString:@"Google destination in the navigation bar destination toggle"]);
         check("tooltip restored", [toggle.toolTip isEqualToString:@"Click to toggle between Chat and Google"]);
         DPDestinationToggleEngineName.on = YES;
+
+        // A root inside a toggle (Dia lays out an inner view of the capsule) is all toggle; its siblings in the field are not.
+        _TtC13NavigationBar13ToggleControl *nestedToggle;
+        NSTextField *nestedTitle;
+        _TtC13NavigationBar16AssistantBarView *nestedField = DPField(window, &nestedToggle, &nestedTitle);
+        NSView *capsuleInner = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 40, 20)];
+        NSTextField *innerText = [NSTextField labelWithString:@"Google"];
+        NSTextField *deepText = [NSTextField labelWithString:@"Google"];
+        [capsuleInner addSubview:innerText];
+        [nestedToggle addSubview:capsuleInner];
+        [capsuleInner addSubview:deepText];
+        check("an inner view of the capsule renames", DPApplyEngineNameToView(capsuleInner, nil));
+        checkText("inner view renamed", innerText, @"Ecosia");
+        checkText("deeper view renamed", deepText, @"Ecosia");
+        checkText("capsule label outside the inner view waits for its own layout", nestedToggle.titleField, @"Google");
+        [nestedField layout];
+        checkText("field layout renames the capsule label", nestedToggle.titleField, @"Ecosia");
+        checkText("field layout leaves the page title", nestedTitle, @"Google");
 
         // Mutation check: a capsule that is never laid out keeps Dia's word, so the checks above fail once the hook stops running.
         _TtC13NavigationBar13ToggleControl *unhooked;

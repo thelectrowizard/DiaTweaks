@@ -9,6 +9,7 @@
 extern DPPatch DPHideSleepingTabs, DPCollapsePinned, DPHideTabGroupBackground, DPUndoCloseTab, DPSavePageAs;
 extern DPPatch DPProfileEmoji, DPProfileEmojiCurrentOnly, DPKeepFoldersOpen, DPUnloadTab, DPCompactSidebarHeader, DPCompactTabRows, DPTidyTabs;
 DPPatch DPCommandBar;
+NSNotificationName const DPPatchesDidChangeNotification = @"DPPatchesDidChange";
 
 static NSString *DPTestSuiteName(void) {
     static NSString *suite;
@@ -39,6 +40,7 @@ void *swift_unknownObjectWeakLoadStrong(void *ref) { return ref && *(__unsafe_un
 void DPSetHint(NSView *view, NSString *text) {}
 void DPShowHint(NSView *view) {}
 void DPTidyTabsNow(NSWindow *window) {}
+void DPTidyStop(void) {}
 NSString *DPTidyUnavailableReason(void) { return nil; }
 void DPOnLaunch(void (^block)(void)) { block(); }
 char DPOverlayKey;
@@ -577,6 +579,13 @@ static CGFloat gInnerShift;
 @end
 @implementation DPFakeVisibleWindow
 - (BOOL)isVisible { return YES; }
+@end
+
+// Full screen can't be entered in a test; Dia's window only reports it in its style mask.
+@interface DPFakeFullScreenWindow : DPFakeVisibleWindow
+@end
+@implementation DPFakeFullScreenWindow
+- (NSWindowStyleMask)styleMask { return super.styleMask | NSWindowStyleMaskFullScreen; }
 @end
 
 // Stands in for a hook installed under Collapse Pinned Tabs that moves the rows above Dia's line.
@@ -1506,6 +1515,22 @@ static void TestCompactSidebarHeader(void) {
     DPCompactSidebarHeader.on = NO;
     [header layout];
     Check(NSEqualRects(row.frame, stock), @"CompactSidebarHeader: puts the corner buttons back when turned off");
+
+    // In full screen Auto-Hide Tabs shows the buttons in the same corner header, which Dia centres 5 pt below the toolbar.
+    NSWindow *full = [[DPFakeFullScreenWindow alloc] initWithContentRect:NSMakeRect(0, 0, 800, 600)
+                                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
+                                                                 backing:NSBackingStoreBuffered defer:NO];
+    [full.contentView addSubview:corner];
+    row.frame = stock;
+    DPCompactSidebarHeader.on = YES;
+    [header layout];
+    inWindow = [lights convertRect:lights.bounds toView:nil];
+    top = NSHeight(full.contentView.superview.bounds) - NSMidY(inWindow);
+    Check(fabs(NSMinX(inWindow) - 14) < 0.5 && fabs(top - (14 + NSHeight(close.frame) / 2)) < 0.5,
+          ([NSString stringWithFormat:@"CompactSidebarHeader: lines the corner buttons up with the toolbar in full screen (x %.1f, centre %.1f)", NSMinX(inWindow), top]));
+    DPCompactSidebarHeader.on = NO;
+    [header layout];
+    Check(NSEqualRects(row.frame, stock), @"CompactSidebarHeader: puts the corner buttons back in full screen when turned off");
 }
 
 @interface _TtC7TabList20TabListSeparatorView : NSView

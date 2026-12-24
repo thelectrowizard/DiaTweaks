@@ -139,3 +139,32 @@ fn remove_finds_a_tweak_by_name_with_or_without_its_extension() {
         assert!(dir.path().join(".Trash").join(removed).exists());
     }
 }
+
+#[test]
+fn remove_takes_the_exact_file_when_two_share_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    fs::create_dir_all(&local).unwrap();
+    for i in 0..20 {
+        let m = local.join(format!("T{i}.m"));
+        let dylib = local.join(format!("T{i}.dylib"));
+        fs::write(&m, "").unwrap();
+        fs::write(&dylib, "").unwrap();
+        let output = diatweaks(dir.path(), &["local", "remove", &format!("T{i}.m")]);
+        assert!(output.status.success());
+        assert!(!m.exists());
+        assert!(dylib.exists());
+    }
+}
+
+#[test]
+fn add_refuses_a_folder_that_holds_the_local_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("a.m"), "").unwrap();
+    let output = diatweaks(dir.path(), &["local", "add", local.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("holds your local tweaks folder"));
+    assert_eq!(fs::read_dir(&local).unwrap().count(), 1);
+}

@@ -27,8 +27,9 @@ static NSTask *DPCLITask(NSArray<NSString *> *args) {
     return task;
 }
 
-static BOOL DPLaunchCLI(NSArray<NSString *> *args) {
+static BOOL DPLaunchCLI(NSArray<NSString *> *args, void (^ended)(void)) {
     NSTask *task = DPCLITask(args);
+    if (ended) task.terminationHandler = ^(NSTask *_) { dispatch_async(dispatch_get_main_queue(), ended); };
     task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
     return [task launchAndReturnError:nil];
 }
@@ -95,7 +96,8 @@ void DPRunCLI(NSArray<NSString *> *args, void (^completion)(NSString *output)) {
 
 void DPHandOffAndQuit(NSArray<NSString *> *args) {
     if (DPHandedOff) return;
-    if (!DPLaunchCLI([args arrayByAddingObjectsFromArray:@[@"--wait", @(getpid()).stringValue, @"--relaunch"]])) return;
+    // The helper outlives a Dia that quits, so if it ends first, Dia cancelled the quit and may try again.
+    if (!DPLaunchCLI([args arrayByAddingObjectsFromArray:@[@"--wait", @(getpid()).stringValue, @"--relaunch"]], ^{ DPHandedOff = NO; })) return;
     DPHandedOff = YES;
     [NSApp terminate:nil];
 }
@@ -103,6 +105,7 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
 @implementation DPUpdates {
     NSMutableDictionary<NSString *, NSMutableArray *> *_whenDownloaded;
     NSMutableArray *_checked, *_recheck;
+    BOOL _freshNext;
     NSMutableDictionary<NSString *, NSString *> *_failed;
     NSString *_unpatchable;
     NSTimer *_progress;
@@ -135,7 +138,9 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
     if (_checking) return;
     _checking = YES;
     [self changed];
-    DPRunCLI(@[@"check", @"--json"], ^(NSString *output) {
+    NSArray *command = _freshNext ? @[@"check", @"--json", @"--fresh"] : @[@"check", @"--json"];
+    _freshNext = NO;
+    DPRunCLI(command, ^(NSString *output) {
         NSData *json = [output dataUsingEncoding:NSUTF8StringEncoding];
         id raw = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
         NSMutableDictionary *parsed = nil;
@@ -168,6 +173,13 @@ void DPHandOffAndQuit(NSArray<NSString *> *args) {
             [self check:nil];
         }
     });
+}
+
+- (void)checkNow:(void (^)(void))done {
+    _freshNext = YES;
+    // A check already running may have reused a saved answer, so run another once it ends.
+    if (_checking) [_recheck addObject:[done ?: ^{} copy]];
+    else [self check:done];
 }
 
 - (void)checkAutomatically:(void (^)(void))done {
@@ -327,7 +339,7 @@ static void DPInstallDownloaded(DPUpdates *updates, NSArray<NSString *> *parts) 
 
 static void DPShowUpdateAlert(void) {
     DPUpdates *updates = DPUpdates.shared;
-    [updates check:^{
+    [updates checkNow:^{
         NSMutableArray<NSString *> *parts = [NSMutableArray new], *names = [NSMutableArray new];
         for (NSString *part in DPParts()) {
             BOOL staged = [updates staged:part];
@@ -369,7 +381,7 @@ static void DPInstallOnQuit(void) {
     NSMutableArray *args = [NSMutableArray arrayWithObjects:@"apply", @"--wait", @(getpid()).stringValue, nil];
     if (dia) [args addObject:@"--dia"];
     if (tweaks) [args addObject:@"--tweaks"];
-    DPLaunchCLI(args);
+    DPLaunchCLI(args, nil);
 }
 
 @protocol DPSparkleUpdater <NSObject>

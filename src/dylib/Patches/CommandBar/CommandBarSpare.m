@@ -140,6 +140,7 @@ BOOL DPParkSpare(DPCommandBarOverlay *overlay) {
     DPStopWatching(overlay);
     DPRemoveShade(overlay);
     overlay.hidden = YES;
+    overlay.alphaValue = 1;
     // Clear now so Dia shrinks suggestions out of sight rather than on reopen.
     NSTextView *text = DPBarText(overlay);
     if (!DPCommandBarKeepText.on && text.string.length) [text insertText:@"" replacementRange:NSMakeRange(0, text.string.length)];

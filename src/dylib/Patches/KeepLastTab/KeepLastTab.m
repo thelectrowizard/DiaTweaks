@@ -2,7 +2,6 @@
 #import "Patches/CommandBar/Tabs.h"
 #import "Patches/CommandBar/CommandBarOverlay.h"
 
-
 static const NSEventModifierFlags DPMods = NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl;
 
 static BOOL DPIsCloseTab(NSEvent *event) {
@@ -24,15 +23,21 @@ static id DPLastTabWithPage(NSWindow *window) {
     return tab;
 }
 
+// Open New Tabs in Command Bar leaves a new tab blank when it follows a close, and learns of closes from menu notifications.
+static void DPExpectBlankPage(void) {
+    NSMenuItem *close = [[NSMenuItem alloc] initWithTitle:@"Close Tab" action:NULL keyEquivalent:@""];
+    [NSNotificationCenter.defaultCenter postNotificationName:NSMenuWillSendActionNotification object:NSApp.mainMenu userInfo:@{ @"MenuItem" : close }];
+}
+
 // Whether it replaced the window's last tab, leaving nothing for Dia to close.
 static BOOL DPReplaceLastTab(NSWindow *window) {
     if (!DPKeepLastTab.on || !window || DPGet(window, &DPOverlayKey)) return NO;
     id closing = DPLastTabWithPage(window);
     NSMenuItem *newTab = closing ? DPMenuItemTitled(NSApp.mainMenu, @"New Tab") : nil;
     if (!newTab) return NO;
-    // With the command bar on, the replacement is left blank, as when Dia replaces a closed last tab.
-    if (DPCommandBar.on) DPExpectLastTabReplacement(window);
-    [newTab.menu performActionForItemAtIndex:[newTab.menu indexOfItem:newTab]];
+    // Sent directly, because choosing it from the menu would tell the command bar a new tab was asked for.
+    if (DPCommandBar.on) DPExpectBlankPage();
+    if (![NSApp sendAction:newTab.action to:newTab.target from:newTab]) return NO;
     DPShowSidebarWhileEmpty(window);
     // Close the old tab once the new one is in front, so the window never runs out of tabs.
     NSString *closingID = DPTabID(closing);

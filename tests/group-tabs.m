@@ -12,9 +12,13 @@ NSArray<NSView *> *DPFindViews(const char *className) {
 }
 id DPSwiftValue(id object, NSString *key) { return [object respondsToSelector:NSSelectorFromString(key)] ? [object valueForKey:key] : nil; }
 NSWindow *DPBrowserWindow(id browser) { return gWindow; }
-NSArray<NSString *> *DPSelectionIDKeys(id selection) { return @[]; }
-NSString *DPIDKey(id value) { return nil; }
-void DPEachValue(id collection, void (^visit)(id value)) {}
+static NSArray<NSString *> *gSelectionKeys;
+NSArray<NSString *> *DPSelectionIDKeys(id selection) { return gSelectionKeys ?: @[]; }
+NSString *DPIDKey(id value) { return [value isKindOfClass:NSString.class] ? value : nil; }
+void DPEachValue(id collection, void (^visit)(id value)) {
+    NSArray *values = [collection isKindOfClass:NSDictionary.class] ? [collection allValues] : ([collection isKindOfClass:NSArray.class] ? collection : @[]);
+    for (id value in values) visit(value);
+}
 #import "Commands/GroupTabs/Selection.m"
 
 NSMenuItem *DPMenuItem(NSString *title, void (^action)(void)) { return [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""]; }
@@ -25,8 +29,9 @@ void DPUngroupDomain(void) {}
 void DPUngroupAllDomains(void) {}
 id DPCommandBrowser(void) { return nil; }
 id DPGroupingDelegate(id browser) { return nil; }
-NSArray *DPTrackedContents(id browser) { return @[]; }
-long long DPSessionOf(id contents) { return 0; }
+static NSArray *gTracked;
+NSArray *DPTrackedContents(id browser) { return gTracked ?: @[]; }
+long long DPSessionOf(id contents) { return [[contents valueForKey:@"sid"] longLongValue]; }
 void DPInstallGroupTabs(void) {}
 NSDictionary *DPDefaultGroupTabsShortcut(void) { return @{}; }
 BOOL DPShortcutRecording(void) { return NO; }
@@ -52,7 +57,7 @@ BOOL DPEventIsKey(NSEvent *event, NSString *key) { return [event.charactersIgnor
 @end
 
 @interface DPFakeTabListController : NSObject
-@property id selectionState;
+@property id selectionState, tabControllers;
 @end
 @implementation DPFakeTabListController
 @end
@@ -62,6 +67,81 @@ BOOL DPEventIsKey(NSEvent *event, NSString *key) { return [event.charactersIgnor
 @end
 @implementation DPFakeTabList
 @end
+
+@interface DPFakeContents : NSObject
+@property long long sid;
+@property NSString *url;
+@end
+@implementation DPFakeContents
+@end
+
+// Dia 1.62's tab holds its panes in one coalesced controller; each pane's controller reads its URL from attributesController.active.url.
+@interface DPFakeActive : NSObject
+@property NSURL *url;
+@end
+@implementation DPFakeActive
+@end
+
+@interface DPFakeAttributes : NSObject
+@property id active;
+@end
+@implementation DPFakeAttributes
+@end
+
+@interface DPFakePaneController : NSObject
+@property id tabSessionID, attributesController;
+@end
+@implementation DPFakePaneController
+@end
+
+@interface DPFakePaneEntry : NSObject
+@property id controller;
+@end
+@implementation DPFakePaneEntry
+@end
+
+@interface DPFakeCoalescedController : NSObject
+@property id paneControllers;
+@end
+@implementation DPFakeCoalescedController
+@end
+
+@interface DPFakeTab : NSObject
+@property NSString *tabID;
+@property id contentControllers, contentViews, coalescedContentController;
+@end
+@implementation DPFakeTab
+@end
+
+static DPFakePaneController *paneController(NSNumber *session, NSURL *url) {
+    DPFakePaneController *inner = [DPFakePaneController new];
+    inner.tabSessionID = session;
+    if (url) {
+        DPFakeActive *active = [DPFakeActive new];
+        active.url = url;
+        DPFakeAttributes *attributes = [DPFakeAttributes new];
+        attributes.active = active;
+        inner.attributesController = attributes;
+    }
+    return inner;
+}
+
+static DPFakePaneEntry *paneEntry(NSNumber *session, NSURL *url) {
+    DPFakePaneEntry *entry = [DPFakePaneEntry new];
+    entry.controller = paneController(session, url);
+    return entry;
+}
+
+static DPFakeTab *coalescedTab(NSString *tabID, NSDictionary *panes) {
+    DPFakeCoalescedController *coalesced = [DPFakeCoalescedController new];
+    coalesced.paneControllers = panes;
+    DPFakeTab *tab = [DPFakeTab new];
+    tab.tabID = tabID;
+    tab.contentControllers = @{};
+    tab.contentViews = @{};
+    tab.coalescedContentController = coalesced;
+    return tab;
+}
 
 static DPFakeWindow *fakeWindow(void) {
     return [[DPFakeWindow alloc] initWithContentRect:NSMakeRect(0, 0, 100, 100) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
@@ -91,6 +171,25 @@ static DPFakeWindow *fakeWindow(void) {
 - (void)browser:(id)browser getAllTabGroupsWithCompletion:(void (^)(NSArray *))completion {
     completion(_groups);
 }
+@end
+
+@interface DPFakeScriptTab : NSObject
+@property NSString *tabId, *URL;
+@end
+@implementation DPFakeScriptTab
+@end
+
+@interface DPFakeScriptWindow : NSObject
+@property NSString *windowId;
+@property NSArray *appleScriptTabs;
+@end
+@implementation DPFakeScriptWindow
+@end
+
+@interface DPFakeScriptDelegate : NSObject
+@property NSArray *appleScriptWindows;
+@end
+@implementation DPFakeScriptDelegate
 @end
 
 @interface DPCountingMenu : NSMenu
@@ -160,6 +259,11 @@ static void settle(BOOL (^done)(void)) {
 
 static NSEvent *key(NSString *characters, NSEventModifierFlags flags) {
     return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags timestamp:0 windowNumber:0 context:nil
+                          characters:characters charactersIgnoringModifiers:characters isARepeat:NO keyCode:0];
+}
+
+static NSEvent *keyInWindow(NSWindow *window, NSString *characters, NSEventModifierFlags flags) {
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags timestamp:0 windowNumber:window.windowNumber context:nil
                           characters:characters charactersIgnoringModifiers:characters isARepeat:NO keyCode:0];
 }
 
@@ -253,6 +357,50 @@ int main(void) {
         gWindow = nil;
         gViews = nil;
 
+        // Dia 1.62 leaves contentControllers and contentViews empty, so a tab's sessions and URLs come from its coalesced controller's panes.
+        window = fakeWindow();
+        gWindow = window;
+        list = [[DPFakeTabList alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
+        [window.contentView addSubview:list];
+        controller = [DPFakeTabListController new];
+        listModel = [DPFakeState new];
+        listModel.presenter = controller;
+        list.viewModel = listModel;
+        controller.selectionState = [NSObject new];
+        gViews = @[ list ];
+
+        DPFakeTab *oldTab = [DPFakeTab new];
+        oldTab.tabID = @"tab-old";
+        oldTab.contentControllers = @{ @"p5": paneController(@15, nil) };
+        DPFakeTab *viewsTab = [DPFakeTab new];
+        viewsTab.tabID = @"tab-views";
+        viewsTab.contentControllers = @{};
+        viewsTab.contentViews = @[ paneController(@16, nil) ];
+        controller.tabControllers = @[ coalescedTab(@"tab-one", @{ @"p1": paneEntry(@11, nil) }),
+                                       coalescedTab(@"tab-url", @{ @"p2": paneEntry(nil, [NSURL URLWithString:@"https://b.test/"]) }),
+                                       coalescedTab(@"tab-split", @{ @"p3": paneEntry(@13, nil), @"p4": paneEntry(@14, nil) }),
+                                       coalescedTab(@"tab-untracked", @{ @"p6": paneEntry(@99, nil) }),
+                                       oldTab, viewsTab ];
+        NSMutableArray *contents = [NSMutableArray array];
+        for (NSNumber *sid in @[ @11, @12, @13, @14, @15, @16 ]) {
+            DPFakeContents *page = [DPFakeContents new];
+            page.sid = sid.longLongValue;
+            page.url = sid.integerValue == 12 ? @"https://b.test/" : [NSString stringWithFormat:@"https://other%@.test/", sid];
+            [contents addObject:page];
+        }
+        gTracked = contents;
+        gSelectionKeys = @[ @"tab-one", @"tab-url", @"tab-split", @"tab-old", @"tab-views" ];
+        expectEqual(DPSelectedSessions(reader), ([NSSet setWithArray:@[ @11, @12, @13, @14, @15, @16 ]]),
+                    @"a Dia 1.62 tab's sessions and URLs are read through its coalesced controller's paneControllers");
+        gSelectionKeys = @[ @"tab-one", @"tab-untracked" ];
+        expectEqual(DPSelectedSessions(reader), nil, @"a pane whose session Dia isn't tracking isn't selected");
+        gSelectionKeys = @[ @"tab-url", @"tab-split" ];
+        expectEqual(DPSelectedSessions(reader), ([NSSet setWithArray:@[ @12, @13, @14 ]]), @"a tab selects the sessions of every pane it holds");
+        gSelectionKeys = nil;
+        gTracked = nil;
+        gWindow = nil;
+        gViews = nil;
+
         DPFakeDelegate *delegate = [DPFakeDelegate new];
         NSObject *browser = [NSObject new];
         DPGroupTabs.on = NO;
@@ -299,11 +447,81 @@ int main(void) {
         settle(^BOOL{ return undoer.calls.count > 0; });
         expectEqual(undoer.calls, (@[ @[ @"remove", (@[ @4, @5 ]) ] ]), @"and takes the tabs back out of their groups");
         expect(!DPCanUndoGrouping() && !DPUndoMonitor, @"after which nothing is left to undo or watch");
+
+        NSWindow *firstWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(-10000, -10000, 100, 100) styleMask:NSWindowStyleMaskTitled
+                                                             backing:NSBackingStoreBuffered defer:NO];
+        NSWindow *secondWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(-10100, -10000, 100, 100) styleMask:NSWindowStyleMaskTitled
+                                                              backing:NSBackingStoreBuffered defer:NO];
+        firstWindow.releasedWhenClosed = NO;
+        secondWindow.releasedWhenClosed = NO;
+        DPFakeDelegate *windowed = [DPFakeDelegate new];
+        __block int turns = 0;
+        void (^fewTurns)(void) = ^{ turns = 0; settle(^BOOL{ return ++turns > 5; }); };
+
+        gWindow = firstWindow;
+        DPOfferUndo(windowed, browser, @[ @7 ], nil);
+        NSEvent *elsewhere = keyInWindow(secondWindow, @"z", NSEventModifierFlagCommand);
+        expect(elsewhere.window == secondWindow, @"the other window's Command-Z comes from that window");
+        expect(DPUndoKey(elsewhere) == elsewhere, @"Command-Z in another window leaves the grouping undo alone");
+        fewTurns();
+        expect(!windowed.calls.count && !DPCanUndoGrouping(), @"and the grouping made in the first window stays grouped");
+
+        gWindow = firstWindow;
+        DPOfferUndo(windowed, browser, @[ @7 ], nil);
+        NSEvent *here = keyInWindow(firstWindow, @"z", NSEventModifierFlagCommand);
+        expect(here.window == firstWindow, @"Command-Z in the first window comes from that window");
+        expect(DPUndoKey(here) == nil, @"Command-Z in the window the grouping was made in still undoes it");
+        settle(^BOOL{ return windowed.calls.count > 0; });
+        expectEqual(windowed.calls, (@[ @[ @"remove", (@[ @7 ]) ] ]), @"and takes that window's tabs back out of their groups");
+        [windowed.calls removeAllObjects];
+
+        gWindow = firstWindow;
+        DPOfferRegroup(windowed, browser, @[ @{@"op": @"add", @"group": @"g", @"ids": @[ @8 ]} ]);
+        NSEvent *elsewhereRegroup = keyInWindow(secondWindow, @"z", NSEventModifierFlagCommand);
+        expect(elsewhereRegroup.window == secondWindow, @"the other window's Command-Z comes from that window");
+        expect(DPUndoKey(elsewhereRegroup) == elsewhereRegroup, @"Command-Z in another window leaves the regrouping undo alone");
+        fewTurns();
+        expect(!windowed.calls.count && !DPCanUndoGrouping(), @"and the tabs regrouped in the first window stay regrouped");
+        gWindow = nil;
+
         DPOfferUndo(undoer, browser, @[ @6 ], nil);
         DPGroupTabs.on = NO;
         DPApplyGroupTabs(&DPGroupTabs);
         expect(!DPCanUndoGrouping() && !DPUndoMonitor, @"turning the tweak off drops the undo and stops watching");
         DPGroupTabs.on = YES;
+
+        // Undo restores tab order in the window that was grouped, even when another window holds the same pages.
+        NSString *urlA = @"https://a.test/", *urlB = @"https://b.test/";
+        DPFakeScriptTab *firstA = [DPFakeScriptTab new], *firstB = [DPFakeScriptTab new];
+        firstA.tabId = @"first-a";
+        firstA.URL = urlA;
+        firstB.tabId = @"first-b";
+        firstB.URL = urlB;
+        DPFakeScriptTab *secondB = [DPFakeScriptTab new], *secondA = [DPFakeScriptTab new];
+        secondB.tabId = @"second-b";
+        secondB.URL = urlB;
+        secondA.tabId = @"second-a";
+        secondA.URL = urlA;
+        DPFakeScriptWindow *firstScript = [DPFakeScriptWindow new];
+        firstScript.windowId = @"w-first";
+        firstScript.appleScriptTabs = @[ firstA, firstB ];
+        DPFakeScriptWindow *secondScript = [DPFakeScriptWindow new];
+        secondScript.windowId = @"w-second";
+        secondScript.appleScriptTabs = @[ secondB, secondA ];
+        DPFakeScriptDelegate *scriptDelegate = [DPFakeScriptDelegate new];
+        scriptDelegate.appleScriptWindows = @[ firstScript, secondScript ];
+        id oldDelegate = NSApp.delegate;
+        NSApp.delegate = (id)scriptDelegate;
+        NSDictionary *urls = @{ @1: urlA, @2: urlB };
+        DPFakeWindow *groupedWindow = fakeWindow();
+        groupedWindow.identifier = @"w-second";
+        gWindow = groupedWindow;
+        expectEqual(DPTabPlaces(browser, urls), (@{ @"order": @[ @"second-b", @"second-a" ], @"sessions": @{ @"second-b": @2, @"second-a": @1 } }),
+                    @"undo restores tab order in the window that was grouped, not another window with the same pages");
+        gWindow = nil;
+        expectEqual(DPTabPlaces(browser, urls), (@{ @"order": @[ @"first-a", @"first-b" ], @"sessions": @{ @"first-a": @1, @"first-b": @2 } }),
+                    @"with no window known the best-matching window is still used");
+        NSApp.delegate = (id)oldDelegate;
 
         NSMutableArray *now = [(NSArray *)@[ @"a", NSNull.null ] mutableCopy];
         expectEqual(DPPlanMoves((NSArray *)@[ NSNull.null, @"a" ], now, @{@"a": @1}, 0), (@[ @[ @1, @1 ] ]), @"a tab Dia lists without an ID is planned around, not compared as a string");

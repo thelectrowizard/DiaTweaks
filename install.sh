@@ -81,6 +81,13 @@ if [ "${DIAPATCH_SKIP_APP_CHECK:-}" != 1 ]; then
     esac
 fi
 
+# A folder downloaded in a browser has every file marked com.apple.quarantine, and macOS won't load a marked dylib or
+# binary that isn't notarized. Clear the mark before building so nothing it copies carries it along.
+if [ -n "$(find "$repo" -xattrname com.apple.quarantine -print -quit 2>/dev/null)" ]; then
+    echo "Removing the macOS download mark (com.apple.quarantine) from $repo..."
+    xattr -dr com.apple.quarantine "$repo" 2>/dev/null || true
+fi
+
 echo "Building DiaTweaks..."
 make -s -j"$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
@@ -143,6 +150,7 @@ rm -rf "$incoming"
 mkdir -p "$incoming" "$support/bin"
 cp build/diapatch build/DiaPatches.dylib build/patches.json ${cli:+"$cli"} "$incoming/"
 cp -R assets/app-icons "$incoming/"
+xattr -dr com.apple.quarantine "$incoming" 2>/dev/null || true
 # Ctrl-C waits for the renames. The patch list and the dylib land before the binaries, so a failure
 # here can't leave a new diapatch reading an old patches.json.
 trap 'interrupted=1' INT TERM HUP
@@ -152,6 +160,7 @@ trap 'interrupted=1' INT TERM HUP
     mv -f "$incoming/diapatch" ${cli:+"$incoming/diatweaks"} "$support/bin/"
     rm -rf "$support/app-icons"
     rm -f "$support/release.plist"  # this is a source build now, not a release
+    rm -rf "$support/staged/DiaTweaks"  # or a release downloaded earlier would later replace this build
     mv -f "$incoming/app-icons" "$support/"
     printf '%s\n' "$repo" > "$support/source-dir"
 )

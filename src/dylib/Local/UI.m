@@ -232,7 +232,7 @@ static char DPLocalPageKey;
 - (NSArray<NSView *> *)installedRows {
     [_removeButtons removeAllObjects];
     if (!_items.count) {
-        return @[ DPFullRow(DPHeading(@"tray", @"systemGrayColor", @[
+        return @[ DPFullRow(DPHeading(@"tray.fill", @"systemGrayColor", @[
             DPLocalPrimary(@"No local tweaks installed"),
             DPLocalSecondary(@"Drop a .m file, a GitHub PR .patch, or a .dylib into your local folder, or add one below."),
         ])) ];
@@ -284,7 +284,7 @@ static char DPLocalPageKey;
 
     NSArray<NSView *> *rows;
     if (_loadingCatalog && !_catalog) {
-        rows = @[ DPFullRow(DPHeading(@"arrow.down.circle", @"systemBlueColor", @[
+        rows = @[ DPFullRow(DPHeading(@"arrow.down.circle.fill", @"systemBlueColor", @[
             DPLocalPrimary(@"Checking available tweaks…"),
             DPLocalSecondary(@"Looking up optional tweaks from DiaTweaks."),
         ])) ];
@@ -295,7 +295,7 @@ static char DPLocalPageKey;
             DPLocalSecondary(_catalogError.length ? _catalogError : @"Try again in a moment."),
         ]), retry) ];
     } else if (!visible.count) {
-        rows = @[ DPFullRow(DPHeading(@"square.and.arrow.down", @"systemGrayColor", @[
+        rows = @[ DPFullRow(DPHeading(@"square.and.arrow.down.fill", @"systemGrayColor", @[
             DPLocalPrimary(@"No optional tweaks yet"),
             DPLocalSecondary(@"Tweaks moved out of the built-in list appear here to install in one click."),
         ])) ];
@@ -490,7 +490,7 @@ DP_PATCH(DPLocalTweaks) {
     .order = 99,
     .title = @"Local Tweaks",
     .detail = @"Run personal tweaks from your local folder — .m sources, PR .patch files or .dylibs — across Dia and DiaTweaks updates.",
-    .symbol = @"hammer",
+    .symbol = @"hammer.fill",
     .tint = @"systemYellowColor",
     .section = @"App",
     .relaunch = YES,

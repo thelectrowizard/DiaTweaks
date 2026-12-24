@@ -11,11 +11,12 @@ static void check(const char *what, BOOL ok) {
 }
 
 // The runtime asks this hook only after its own tables miss, so it counts the slow lookups.
-static unsigned DPLookups;
+static unsigned DPLookups, DPPeekLookups;
 static objc_hook_getClass DPPreviousLookup;
 
 static BOOL DPCountLookup(const char *name, Class *cls) {
     if (!strncmp(name, "DiaTweaksTests.Missing", 22)) DPLookups++;
+    if (!strcmp(name, DPDiaPeekHostView160) || !strcmp(name, DPDiaPeekViewController160)) DPPeekLookups++;
     return DPPreviousLookup(name, cls);
 }
 
@@ -31,6 +32,13 @@ int main(void) {
         BOOL any = NO;
         for (int i = 0; i < 1000; i++) any |= DPIsKind(view, "DiaTweaksTests.Missing");
         check("a missing class is looked up once", !any && DPLookups == before + 1);
+
+        // Dia before 1.60 has only the old Peek names, and superview walks ask for them on every level.
+        before = DPPeekLookups;
+        BOOL old = YES;
+        for (int i = 0; i < 1000; i++)
+            old &= !strcmp(DPPeekHostViewName(), DPDiaPeekHostView) && !strcmp(DPPeekViewControllerName(), DPDiaPeekViewController);
+        check("Peek's 1.60 class names are looked up once each when Dia doesn't have them", old && DPPeekLookups == before + 2);
 
         char names[300][40];
         for (unsigned i = 0; i < 300; i++) snprintf(names[i], sizeof names[i], "DiaTweaksTests.Missing%u", i);

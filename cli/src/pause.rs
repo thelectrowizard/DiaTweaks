@@ -13,7 +13,7 @@ use crate::{
 };
 
 pub fn set(env: &Env, ui: &Ui, paused: bool) -> Result<()> {
-    let manifest = Manifest::load(env)?;
+    let manifest = Manifest::load_with_local(env)?;
     let _lock = lock::acquire(env, ui)?;
     if dia::is_paused(&env.support) == paused {
         ui.done(if paused {
@@ -67,8 +67,12 @@ pub fn set(env: &Env, ui: &Ui, paused: bool) -> Result<()> {
         )),
     }
     let waiting: Vec<&str> = if dia::is_live(env) {
+        let icon_linked = dia::has_linked_icon_catalog(&env.app);
+        let brief_patched = dia::has_brief_language(&env.app);
         on.iter()
-            .filter(|&&index| manifest.patches[index].relaunch)
+            .filter(|&&index| {
+                tweaks::needs_relaunch(&manifest, index, false, icon_linked, brief_patched)
+            })
             .map(|&index| manifest.title(index))
             .collect()
     } else {

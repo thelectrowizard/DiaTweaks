@@ -1,4 +1,5 @@
 #import "Patches/DestinationToggleEngineName/DestinationToggleEngineName.h"
+#import "Commands/GroupTabs/GroupTabs.h"
 #import <objc/message.h>
 
 extern DPPatch DPDestinationToggleEngineName;
@@ -6,21 +7,15 @@ extern DPPatch DPDestinationToggleEngineName;
 static NSString *const DPGoogle = @"Google";
 static NSString *const DPChat = @"Chat";
 
-static NSMapTable<NSWindow *, id> *DPBrowsers;
 static char DPTextKey, DPLabelKey, DPTipKey;
 // Set while Dia's own "Google" is still swapped out somewhere, so turning the tweak off knows to sweep.
 static BOOL DPApplied;
-
-static void DPBrowser_setWindow(id self, SEL _cmd, NSWindow *window) {
-    DPCallOriginal(DPBrowser_setWindow, self, window);
-    if (window) [DPBrowsers setObject:self forKey:window];
-}
 
 static id DPAsk(id object, SEL sel) { return [object respondsToSelector:sel] ? ((id (*)(id, SEL))objc_msgSend)(object, sel) : nil; }
 
 NSString *DPEngineNameForWindow(NSWindow *window) {
     id browser = nil;
-    for (NSWindow *w = window; w && !browser; w = w.parentWindow) browser = [DPBrowsers objectForKey:w];
+    for (NSWindow *w = window; w && !browser; w = w.parentWindow) browser = DPBrowserOfWindow(w);
     NSString *name = DPAsk(DPAsk(DPAsk(DPAsk(browser, @selector(context)), @selector(preferences)), @selector(getDefaultSearchEngine)), @selector(name));
     return [name isKindOfClass:NSString.class] ? name : nil;
 }
@@ -40,6 +35,14 @@ static NSArray<NSView *> *DPAllViews(NSView *root) {
         [stack addObjectsFromArray:view.subviews];
     }
     return views;
+}
+
+// Collects root's subtree and, apart, the views inside a toggle: one walk down, not a walk up to the window per view.
+static void DPCollectViews(NSView *view, BOOL inside, Class toggle, NSMutableArray<NSView *> *all, NSMutableArray<NSView *> *inToggle) {
+    inside = inside || (toggle && [view isKindOfClass:toggle]);
+    [all addObject:view];
+    if (inside) [inToggle addObject:view];
+    for (NSView *sub in view.subviews) DPCollectViews(sub, inside, toggle, all, inToggle);
 }
 
 static NSString *DPTextOf(NSView *view) {
@@ -161,13 +164,13 @@ static void DPInvalidate(NSView *view) {
 
 BOOL DPRelabelEngineText(NSView *root, NSString *name) {
     if (!root) return NO;
-    NSArray<NSView *> *views = DPAllViews(root);
     Class toggle = objc_getClass(DPDiaToggleControl);
+    NSMutableArray<NSView *> *views = [NSMutableArray new], *inToggle = [NSMutableArray new];
+    DPCollectViews(root, toggle && DPInside(root.superview, toggle), toggle, views, inToggle);
     // The Chat/Search dropdown is the only view that lists both halves; the address field never is, and its page title can read "Google" too.
     BOOL menu = !DPIsKind(root, DPDiaAddressField) && DPHasText(views, DPChat) && (DPHasText(views, DPGoogle) || DPAnyOverride(views));
     NSMutableArray<NSView *> *changed = [NSMutableArray new];
-    for (NSView *view in views) {
-        if (!menu && !DPInside(view, toggle)) continue;
+    for (NSView *view in menu ? views : inToggle) {
         BOOL text = DPRelabelText(view, name);
         BOOL chrome = (menu || (toggle && [view isKindOfClass:toggle])) && DPRelabelChrome(view, name);
         if (text || chrome) [changed addObject:view];
@@ -230,7 +233,7 @@ static BOOL DPMenuAnyOverride(NSMenu *menu) {
 // Dia may present the dropdown as an NSMenu from a shared helper, so relabel it before it starts tracking.
 BOOL DPApplyMenu(NSMenu *menu, NSView *view) {
     if (!menu || !view) return NO;
-    if (!DPDestinationToggleEngineName.on && !DPApplied) return NO;
+    if (!DPDestinationToggleEngineName.on && !DPApplied && !DPMenuAnyOverride(menu)) return NO;
     if (!DPInsideAddressField(view)) return NO;
     if (!DPMenuHasTitle(menu, DPChat) || !(DPMenuHasTitle(menu, DPGoogle) || DPMenuAnyOverride(menu))) return NO;
     NSString *name = DPDestinationToggleEngineName.on ? DPEngineDisplayName(DPEngineNameForWindow(view.window)) : nil;
@@ -307,8 +310,6 @@ static NSString *DPVerifyDestinationToggleEngineName(DPPatch *patch) {
 }
 
 static void DPInstallDestinationToggleEngineName(void) {
-    DPBrowsers = [NSMapTable weakToWeakObjectsMapTable];
-    DPHook(DPDiaBrowser, @selector(setWindow:), (IMP)DPBrowser_setWindow);
     DPHook(DPDiaAddressField, @selector(layout), (IMP)DPBar_layout);
     DPHook(DPDiaToggleControl, @selector(updateLayer), (IMP)DPToggle_updateLayer);
     DPHook("NSPopover", @selector(showRelativeToRect:ofView:preferredEdge:), (IMP)DPNSPopover_show);

@@ -26,35 +26,40 @@ static id DPGroupProperties(NSString *title) {
 }
 
 static void (^DPUndoGrouping)(void);
+static __weak NSWindow *DPUndoWindow;
 static id DPUndoMonitor;
 
 BOOL DPCanUndoGrouping(void) { return DPUndoGrouping != nil; }
 
 void DPForgetGroupingUndo(void) {
     DPUndoGrouping = nil;
+    DPUndoWindow = nil;
     if (DPUndoMonitor) [NSEvent removeMonitor:DPUndoMonitor];
     DPUndoMonitor = nil;
 }
 
 static NSEvent *DPUndoKey(NSEvent *event) {
+    NSWindow *window = DPUndoWindow;
     void (^undo)(void) = DPUndoGrouping;
     DPForgetGroupingUndo();
+    BOOL sameWindow = !window || !event.window || event.window == window;
     NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
-    if (!undo || DPShortcutRecording() || mods != NSEventModifierFlagCommand || !DPEventIsKey(event, @"z")) return event;
+    if (!undo || !sameWindow || DPShortcutRecording() || mods != NSEventModifierFlagCommand || !DPEventIsKey(event, @"z")) return event;
     undo();
     return nil;
 }
 
-static void DPArmUndo(void (^undo)(void)) {
+static void DPArmUndo(NSWindow *window, void (^undo)(void)) {
     DPForgetGroupingUndo();
     if (!DPGroupTabs.on) return;
     DPUndoGrouping = undo;
+    DPUndoWindow = window;
     DPUndoMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) { return DPUndoKey(event); }];
 }
 
 void DPOfferUndo(id delegate, id browser, NSArray *ids, NSDictionary *places) {
     __weak id weakDelegate = delegate, weakBrowser = browser;
-    DPArmUndo(^{
+    DPArmUndo(DPBrowserWindow(browser), ^{
         id delegate = weakDelegate, browser = weakBrowser;
         if (delegate && browser) DPRemoveFromGroups(delegate, browser, ids, ^{ if (places) DPRestorePlaces(delegate, browser, places); });
     });
@@ -62,7 +67,7 @@ void DPOfferUndo(id delegate, id browser, NSArray *ids, NSDictionary *places) {
 
 void DPOfferRegroup(id delegate, id browser, NSArray<NSDictionary *> *ops) {
     __weak id weakDelegate = delegate, weakBrowser = browser;
-    DPArmUndo(^{
+    DPArmUndo(DPBrowserWindow(browser), ^{
         id delegate = weakDelegate, browser = weakBrowser;
         if (delegate && browser) DPRunOps(delegate, browser, ops, 0, ^{});
     });
@@ -106,7 +111,7 @@ static void DPGroupBrowser(id browser, NSSet<NSNumber *> *only) {
         NSSet *idSet = [NSSet setWithArray:ids];
         NSMutableDictionary *urls = [NSMutableDictionary new];
         for (NSDictionary *tab in tabs) if ([idSet containsObject:tab[@"session"]]) urls[tab[@"session"]] = tab[@"url"];
-        NSDictionary *places = DPTabPlaces(urls);
+        NSDictionary *places = DPTabPlaces(browser, urls);
         DPRunOps(delegate, browser, ops, 0, ^{ DPOfferUndo(delegate, browser, ids, places); });
     });
 }
