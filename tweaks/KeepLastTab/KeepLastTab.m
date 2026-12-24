@@ -1,4 +1,4 @@
-#import "Patches/KeepLastTab/KeepLastTab.h"
+#import "KeepLastTab.h"
 #import "Patches/CommandBar/Tabs.h"
 #import "Patches/CommandBar/CommandBarOverlay.h"
 

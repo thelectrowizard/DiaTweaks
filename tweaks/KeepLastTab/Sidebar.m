@@ -1,4 +1,4 @@
-#import "Patches/KeepLastTab/KeepLastTab.h"
+#import "KeepLastTab.h"
 #import <QuartzCore/QuartzCore.h>
 #import "Patches/CommandBar/Tabs.h"
 #import "Patches/CommandBar/CommandBarOverlay.h"
@@ -11,29 +11,46 @@ static NSMapTable<NSWindow *, NSArray *> *DPEmptyWindows;  // [was open, when it
 static NSTimer *DPEmptyWatch;
 static char DPLockedKey;
 
-static NSView *DPSidebarButton(NSWindow *window) {
-    return DPFindView(window.contentView.superview, ^BOOL(NSView *view) { return DPHasLabel(view, @"Toggle sidebar"); });
+// Dia keeps one in the toolbar, one in the sidebar and, since 1.63, one in the window's corner, and hides all but one.
+static NSArray<NSView *> *DPSidebarButtons(NSWindow *window) {
+    NSMutableArray<NSView *> *buttons = [NSMutableArray new];
+    DPFindView(window.contentView.superview, ^BOOL(NSView *view) {
+        if (DPHasLabel(view, @"Toggle sidebar")) [buttons addObject:view];
+        return NO;
+    });
+    return buttons;
 }
 
+// The corner has a header of its own, and so does the sidebar that slides over the page while tabs are hidden.
 static BOOL DPSidebarOpen(NSWindow *window) {
-    NSView *header = DPFindView(window.contentView, ^BOOL(NSView *view) { return DPIsKind(view, DPDiaSidebarHeader); });
-    return header && !header.isHiddenOrHasHiddenAncestor && NSMinX([header convertRect:header.bounds toView:nil]) >= 0;
+    return DPFindView(window.contentView, ^BOOL(NSView *view) {
+        if (!DPIsKind(view, DPDiaSidebarHeader) || view.isHiddenOrHasHiddenAncestor || NSMinX([view convertRect:view.bounds toView:nil]) < 0) return NO;
+        for (NSView *up = view.superview; up; up = up.superview)
+            if (DPIsKind(up, DPDiaSidebarCorner) || DPIsKind(up, DPDiaFloatingSidebar)) return NO;
+        return YES;
+    }) != nil;
 }
 
-static void DPLockButton(NSWindow *window, BOOL locked) {
-    NSControl *button = (NSControl *)DPSidebarButton(window);
-    if (!button) return;
-    DPSet(button, &DPLockedKey, locked ? @YES : nil);
-    if ([button respondsToSelector:@selector(setEnabled:)]) button.enabled = !locked;
-    button.alphaValue = locked ? 0.3 : 1;
-    button.toolTip = locked ? @"The sidebar stays open while the window has no tabs" : nil;
+static void DPLockButtons(NSWindow *window, BOOL locked) {
+    for (NSView *button in DPSidebarButtons(window)) {
+        if (!locked && !DPGet(button, &DPLockedKey)) continue;
+        DPSet(button, &DPLockedKey, locked ? @YES : nil);
+        if ([button respondsToSelector:@selector(setEnabled:)]) ((NSControl *)button).enabled = !locked;
+        button.alphaValue = locked ? 0.3 : 1;
+        button.toolTip = locked ? @"The sidebar stays open while the window has no tabs" : nil;
+    }
 }
 
 static void DPPressSidebarButton(NSWindow *window) {
-    NSView *button = DPSidebarButton(window);
+    NSView *button = nil;
+    for (NSView *candidate in DPSidebarButtons(window))
+        if (!button || (button.isHiddenOrHasHiddenAncestor && !candidate.isHiddenOrHasHiddenAncestor)) button = candidate;
     id locked = DPGet(button, &DPLockedKey);
     DPSet(button, &DPLockedKey, nil);
+    BOOL enabled = ![button respondsToSelector:@selector(isEnabled)] || ((NSControl *)button).enabled;
+    if (!enabled) ((NSControl *)button).enabled = YES;
     [button accessibilityPerformPress];
+    if (!enabled) ((NSControl *)button).enabled = NO;
     DPSet(button, &DPLockedKey, locked);
 }
 
@@ -45,7 +62,7 @@ static BOOL DPStillEmpty(NSWindow *window) {
 static void DPLeaveEmpty(NSWindow *window) {
     BOOL wasOpen = [[DPEmptyWindows objectForKey:window].firstObject boolValue];
     [DPEmptyWindows removeObjectForKey:window];
-    DPLockButton(window, NO);
+    DPLockButtons(window, NO);
     if (!wasOpen && DPSidebarOpen(window)) DPPressSidebarButton(window);
 }
 
@@ -56,7 +73,7 @@ static void DPCheckEmptyWindows(void) {
         if (!DPKeepLastTab.on || !window.isVisible || (!settling && !DPStillEmpty(window))) DPLeaveEmpty(window);
         else if (!DPHasStrip(window)) {
             if (!DPSidebarOpen(window)) DPPressSidebarButton(window);
-            DPLockButton(window, YES);  // Dia rebuilds the toolbar as it relays out, so this is reapplied.
+            DPLockButtons(window, YES);  // Dia rebuilds the toolbar as it relays out, so this is reapplied.
         }
     }
     if (!DPEmptyWindows.count) {

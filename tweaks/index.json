@@ -48,6 +48,30 @@
       ]
     },
     {
+      "id": "KeepLastTab",
+      "files": [
+        "KeepLastTab/KeepLastTab.h",
+        "KeepLastTab/KeepLastTab.m",
+        "KeepLastTab/Sidebar.m"
+      ],
+      "patches": [
+        {
+          "key": "keepLastTab",
+          "title": "Keep Window Open on Last Tab",
+          "detail": "Closing a window’s last tab leaves a new tab page instead of closing the window, and closing that closes the window. With Open New Tabs in Command Bar on, it leaves an empty page instead, like Arc and Zen. The sidebar stays open until you open a page.",
+          "symbol": "macwindow.badge.plus macwindow",
+          "tint": "systemPinkColor",
+          "section": "Tabs",
+          "defaultOn": false,
+          "experimental": false,
+          "requires": null,
+          "disabledBy": null,
+          "coveredBy": null,
+          "relaunch": false
+        }
+      ]
+    },
+    {
       "id": "LaunchFlags",
       "files": [
         "LaunchFlags/LaunchFlags.h",
@@ -69,6 +93,47 @@
           "disabledBy": null,
           "coveredBy": null,
           "relaunch": true
+        }
+      ]
+    },
+    {
+      "id": "MiniPlayer",
+      "files": [
+        "MiniPlayer/Media.m",
+        "MiniPlayer/MiniPlayer.h",
+        "MiniPlayer/MiniPlayer.m",
+        "MiniPlayer/PlayerView.m",
+        "MiniPlayer/SystemMedia.m",
+        "MiniPlayer/TabMedia.m"
+      ],
+      "patches": [
+        {
+          "key": "miniPlayer",
+          "title": "Mini Player",
+          "detail": "Show playback controls at the bottom of the sidebar while another tab is playing. Point at them for the title, artwork and progress, and click the title to go there. All System Audio follows other apps too, like Music and Spotify.",
+          "symbol": "play.square.stack.fill play.rectangle.fill",
+          "tint": "systemPinkColor",
+          "section": "Sidebar & Tab Bar",
+          "defaultOn": false,
+          "experimental": false,
+          "requires": null,
+          "disabledBy": null,
+          "coveredBy": null,
+          "relaunch": false
+        },
+        {
+          "key": "miniPlayerNotes",
+          "title": "Floating Music Notes",
+          "detail": "Let music notes drift up from the mini player while something plays.",
+          "symbol": "music.note",
+          "tint": "systemPinkColor",
+          "section": null,
+          "defaultOn": false,
+          "experimental": false,
+          "requires": "miniPlayer",
+          "disabledBy": null,
+          "coveredBy": null,
+          "relaunch": false
         }
       ]
     },

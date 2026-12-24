@@ -66,6 +66,8 @@ body:
         - Tidy Tabs
         - Unload Tabs
         - Keep Window Open on Last Tab
+        - Mini Player
+        - Floating Music Notes
         - Clean Tab Titles
         - Undo Closing a Tab
         - Group Tabs by Domain
