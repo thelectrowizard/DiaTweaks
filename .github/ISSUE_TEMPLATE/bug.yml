@@ -65,6 +65,8 @@ body:
         - Delete Profile from Sidebar
         - Tidy Tabs
         - Unload Tabs
+        - Mini Player
+        - Floating Music Notes
         - Clean Tab Titles
         - Undo Closing a Tab
         - Group Tabs by Domain
