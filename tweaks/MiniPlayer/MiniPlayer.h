@@ -6,7 +6,7 @@ extern DPPatch DPMiniPlayer, DPMiniPlayerNotes;
 @interface DPMedia : NSObject
 @property (nonatomic, copy) NSString *title, *artist;
 @property (nonatomic, strong) NSImage *artwork, *icon;
-@property (nonatomic) BOOL playing, dismissed, canSkipBack, canSkipForward, canSeek;
+@property (nonatomic) BOOL playing, dismissed, inPictureInPicture, canSkipBack, canSkipForward, canSeek;
 @property (nonatomic) double elapsed, duration, rate;  // Seconds. The duration is 0 when it has none, as in a live stream.
 @property (nonatomic) CFTimeInterval sampledAt, startedAt;
 @property (nonatomic, readonly) double position;
@@ -19,7 +19,7 @@ extern DPPatch DPMiniPlayer, DPMiniPlayerNotes;
 - (void)skipForward;
 - (void)seekTo:(double)seconds;
 - (void)toggleMute;
-- (void)pictureInPicture;
+- (void)togglePictureInPicture;
 - (void)reveal;
 - (BOOL)shownIn:(NSWindow *)window;  // Already on screen there, so its player would only repeat it.
 @end
@@ -38,8 +38,8 @@ NSString *DPSystemMediaProblem(void);
 @interface DPMiniPlayerView : NSView
 @property (nonatomic, strong) DPMedia *media;
 @property (nonatomic, readonly) BOOL expanded;
+@property (nonatomic, readonly) CGFloat rowHeight, fullHeight;
+- (instancetype)initInTabBar:(BOOL)tabBar;  // There the card opens downwards, and is as tall as a tab.
 - (void)update;
 @end
 
-#define DPPlayerCollapsedHeight ((CGFloat)40)
-#define DPPlayerExpandedHeight (2 * DPPlayerCollapsedHeight)

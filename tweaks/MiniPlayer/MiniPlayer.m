@@ -1,10 +1,11 @@
 #import "MiniPlayer.h"
 
 static const CGFloat DPPlayerInset = 6, DPPlayerGap = 6;
-static NSHashTable<NSViewController *> *DPSidebars;
+static const CGFloat DPStripPlayerWidth = 196, DPStripTop = 5, DPStripMinimum = 600;  // A narrower window keeps its tabs instead.
+static NSHashTable<NSViewController *> *DPHosts;
 static NSTimer *DPMetadataTimer;
 static BOOL DPChangePending;
-static char DPCardKey, DPShrunkKey, DPKeptKey;
+static char DPCardKey, DPShrunkKey, DPKeptKey, DPHostedKey;
 
 static BOOL DPFollowsSystem(void) { return [DPChoice(&DPMiniPlayer) isEqual:@"system"]; }
 
@@ -55,44 +56,84 @@ static void DPMakeRoom(NSView *sidebar, CGFloat bottom, CGFloat room) {
     }
 }
 
-static void DPPlaceCard(NSView *sidebar) {
-    DPMiniPlayerView *card = DPGet(sidebar, &DPCardKey);
-    if (!card || !sidebar.isFlipped) return;
+static void DPPlaceInSidebar(NSView *sidebar, DPMiniPlayerView *card) {
+    if (!sidebar.isFlipped) return;
     BOOL shown = card.media != nil;
     CGFloat bottom = DPSidebarBottom(sidebar), gap = bottom < NSMaxY(sidebar.bounds) - 0.5 ? 2 : DPPlayerInset;
-    DPMakeRoom(sidebar, bottom, shown ? DPPlayerCollapsedHeight + gap + DPPlayerGap : 0);
+    DPMakeRoom(sidebar, bottom, shown ? card.rowHeight + gap + DPPlayerGap : 0);
     if (!shown) return;
-    NSRect frame = NSMakeRect(DPPlayerInset, bottom - gap - DPPlayerExpandedHeight, NSWidth(sidebar.bounds) - 2 * DPPlayerInset, DPPlayerExpandedHeight);
+    NSRect frame = NSMakeRect(DPPlayerInset, bottom - gap - card.fullHeight, NSWidth(sidebar.bounds) - 2 * DPPlayerInset, card.fullHeight);
     if (!NSEqualRects(card.frame, frame)) card.frame = frame;
 }
 
-static void DPUpdateSidebar(NSViewController *controller) {
-    NSView *sidebar = controller.view;
-    DPMiniPlayerView *card = DPGet(sidebar, &DPCardKey);
-    DPMedia *media = sidebar.window ? DPMediaFor(sidebar.window, card.media) : nil;
+// The tabs give up the player's width. It opens over the page, so it sits beside the strip rather than in it.
+static void DPPlaceInStrip(NSView *strip, DPMiniPlayerView *card) {
+    BOOL shown = card.media != nil;
+    CGFloat room = shown ? DPStripPlayerWidth + DPPlayerInset : 0;
+    DPFindView(strip, ^BOOL(NSView *view) {
+        if (!DPIsKind(view, DPDiaTabStripTabs)) return NO;
+        CGFloat width = NSWidth(view.superview.bounds) - room;
+        BOOL ours = [DPGet(view, &DPShrunkKey) boolValue];
+        if ((room || ours) && width > 0 && !DPNear(width, NSWidth(view.frame)) && DPMayAdjust(view)) [view setFrameSize:NSMakeSize(width, NSHeight(view.frame))];
+        DPSet(view, &DPShrunkKey, room ? @YES : nil);
+        return NO;
+    });
+    NSView *home = card.superview;
+    if (!shown || !home.isFlipped) return;
+    NSRect bar = [home convertRect:strip.bounds fromView:strip];
+    NSRect frame = NSMakeRect(NSMaxX(bar) - DPPlayerInset - DPStripPlayerWidth, NSMinY(bar) + DPStripTop, DPStripPlayerWidth, card.fullHeight);
+    if (!NSEqualRects(card.frame, frame)) card.frame = frame;
+}
+
+static BOOL DPIsStrip(NSViewController *controller) { return DPIsKind(controller, DPDiaTabStripController); }
+
+static NSView *DPCardHome(NSViewController *controller) { return DPIsStrip(controller) ? controller.view.superview : controller.view; }
+
+static BOOL DPCanHost(NSViewController *controller) {
+    NSView *view = controller.view;
+    if (!view.window || !DPIsStrip(controller)) return view.window != nil;
+    return !view.hiddenOrHasHiddenAncestor && NSWidth(view.bounds) >= DPStripMinimum;
+}
+
+static void DPPlaceCard(NSViewController *controller) {
+    DPMiniPlayerView *card = DPGet(controller.view, &DPCardKey);
+    if (!card) return;
+    if (DPIsStrip(controller)) DPPlaceInStrip(controller.view, card);
+    else DPPlaceInSidebar(controller.view, card);
+}
+
+static void DPUpdateHost(NSViewController *controller) {
+    DPMiniPlayerView *card = DPGet(controller.view, &DPCardKey);
+    BOOL hosts = DPCanHost(controller);
+    NSView *home = DPCardHome(controller);
+    DPMedia *media = hosts && home ? DPMediaFor(controller.view.window, card.media) : nil;
     if (!media && !card.media) return;
     if (!card) {
-        card = [[DPMiniPlayerView alloc] initWithFrame:NSZeroRect];
-        DPSet(sidebar, &DPCardKey, card);
+        card = [[DPMiniPlayerView alloc] initInTabBar:DPIsStrip(controller)];
+        DPSet(controller.view, &DPCardKey, card);
     }
     BOOL appearing = !card.media && media;
     if (media && media != card.media) DPRefreshTabMedia(media);
     card.media = media;
-    if (card.superview != sidebar || sidebar.subviews.lastObject != card) [sidebar addSubview:card positioned:NSWindowAbove relativeTo:nil];
+    if (home && (card.superview != home || home.subviews.lastObject != card)) [home addSubview:card positioned:NSWindowAbove relativeTo:nil];
     if (appearing) card.alphaValue = 0;
-    DPPlaceCard(sidebar);
+    DPPlaceCard(controller);
     [card update];
     if (appearing) card.hidden = NO;
+    if (!hosts) {  // Its bar is gone, so there's nothing left to fade out in.
+        card.hidden = YES;
+        return;
+    }
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
         context.duration = 0.18;
         card.animator.alphaValue = media ? 1 : 0;
     } completionHandler:^{ if (!card.media) card.hidden = YES; }];
 }
 
-static void DPUpdateSidebars(void) {
+static void DPUpdateHosts(void) {
     BOOL following = NO;
-    for (NSViewController *controller in DPSidebars.allObjects) {
-        DPUpdateSidebar(controller);
+    for (NSViewController *controller in DPHosts.allObjects) {
+        DPUpdateHost(controller);
         following |= [DPGet(controller.view, &DPCardKey) media].playing;
     }
     // Pages don't announce a new title, so what's showing is asked again now and then.
@@ -100,7 +141,7 @@ static void DPUpdateSidebars(void) {
     [DPMetadataTimer invalidate];
     DPMetadataTimer = following ? [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
         NSMutableSet *asked = [NSMutableSet new];
-        for (NSViewController *controller in DPSidebars.allObjects) {
+        for (NSViewController *controller in DPHosts.allObjects) {
             DPMedia *media = [DPGet(controller.view, &DPCardKey) media];
             if (!media || [asked containsObject:media]) continue;
             [asked addObject:media];
@@ -115,17 +156,34 @@ void DPMediaChanged(void) {
     DPChangePending = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         DPChangePending = NO;
-        DPUpdateSidebars();
+        DPUpdateHosts();
     });
+}
+
+static void DPHostLaidOut(NSViewController *controller) {
+    // Changing between the sidebar and the tab bar lays out only the one that's now showing, so both get a look.
+    BOOL hosts = DPCanHost(controller), hosted = [DPGet(controller, &DPHostedKey) boolValue];
+    if (![DPHosts containsObject:controller] || hosts != hosted) {
+        [DPHosts addObject:controller];
+        DPSet(controller, &DPHostedKey, @(hosts));
+        DPMediaChanged();
+    }
+    DPPlaceCard(controller);
 }
 
 static void DPSidebar_didLayout(NSViewController *self, SEL _cmd) {
     DPCallOriginal(DPSidebar_didLayout, self);
-    if (![DPSidebars containsObject:self]) {
-        [DPSidebars addObject:self];
-        DPMediaChanged();
-    }
-    DPPlaceCard(self.view);
+    DPHostLaidOut(self);
+}
+
+static void DPStrip_didLayout(NSViewController *self, SEL _cmd) {
+    DPCallOriginal(DPStrip_didLayout, self);
+    DPHostLaidOut(self);
+}
+
+static void DPStrip_didDisappear(NSViewController *self, SEL _cmd) {
+    DPCallOriginal(DPStrip_didDisappear, self);
+    DPHostLaidOut(self);
 }
 
 // Switching tabs changes which pages are already on screen.
@@ -140,9 +198,11 @@ static void DPApplyMiniPlayer(DPPatch *patch) {
 }
 
 static void DPInstallMiniPlayer(void) {
-    DPSidebars = [NSHashTable weakObjectsHashTable];
+    DPHosts = [NSHashTable weakObjectsHashTable];
     DPInstallTabMedia();
     DPHook(DPDiaSidebarController, @selector(viewDidLayout), (IMP)DPSidebar_didLayout);
+    DPHook(DPDiaTabStripController, @selector(viewDidLayout), (IMP)DPStrip_didLayout);
+    DPHook(DPDiaTabStripController, @selector(viewDidDisappear), (IMP)DPStrip_didDisappear);
     DPHook(DPDiaContentPane, @selector(viewDidMoveToWindow), (IMP)DPPane_didMoveToWindow);
     DPOnLaunch(^{ DPApplyMiniPlayer(&DPMiniPlayer); });
     DPOnQuit(^{ DPSyncSystemMedia(NO); });
@@ -156,10 +216,10 @@ static NSMenu *DPMiniPlayerSources(void) {
 }
 
 static NSString *DPVerifyMiniPlayer(DPPatch *patch) {
-    for (NSViewController *controller in DPSidebars.allObjects) {
+    for (NSViewController *controller in DPHosts.allObjects) {
         DPMiniPlayerView *card = DPGet(controller.view, &DPCardKey);
         if (!patch->on && card.media) return @"the player is still showing";
-        if (patch->on && card.media && card.superview != controller.view) return @"the player isn’t in the sidebar";
+        if (patch->on && card.media && card.superview != DPCardHome(controller)) return @"the player isn’t in the sidebar or tab bar";
     }
     return patch->on ? DPSystemMediaProblem() : nil;
 }
@@ -168,11 +228,11 @@ DP_PATCH(DPMiniPlayer) {
     .key = @"miniPlayer",
     .order = 85,
     .title = @"Mini Player",
-    .detail = @"Show playback controls at the bottom of the sidebar while another tab is playing. Point at them for the title, artwork and progress, and click the title to go there. All System Audio follows other apps too, like Music and Spotify.",
+    .detail = @"Show playback controls at the bottom of the sidebar, or beside the tabs at the top, while another tab is playing. Point at them for the title, artwork and progress, and click the title to go there. All System Audio follows other apps too, like Music and Spotify.",
     .symbol = @"play.square.stack.fill play.rectangle.fill",
     .tint = @"systemPinkColor",
     .section = @"Sidebar & Tab Bar",
-    .classes = DPClasses(DPDiaSidebarController, DPDiaMediaSession),
+    .classes = DPClasses(DPDiaSidebarController, DPDiaTabStripController, DPDiaMediaSession),
     .choice = @"miniPlayerSource",
     .defaultChoice = @"tabs",
     .choices = DPMiniPlayerSources,

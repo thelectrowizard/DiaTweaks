@@ -86,7 +86,7 @@
         {
           "key": "miniPlayer",
           "title": "Mini Player",
-          "detail": "Show playback controls at the bottom of the sidebar while another tab is playing. Point at them for the title, artwork and progress, and click the title to go there. All System Audio follows other apps too, like Music and Spotify.",
+          "detail": "Show playback controls at the bottom of the sidebar, or beside the tabs at the top, while another tab is playing. Point at them for the title, artwork and progress, and click the title to go there. All System Audio follows other apps too, like Music and Spotify.",
           "symbol": "play.square.stack.fill play.rectangle.fill",
           "tint": "systemPinkColor",
           "section": "Sidebar & Tab Bar",

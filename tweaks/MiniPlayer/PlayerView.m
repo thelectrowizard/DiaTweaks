@@ -1,7 +1,8 @@
 #import "MiniPlayer.h"
 
-// Dia's own sidebar: its selected tab's fill and shadow, its icons, and text the size of a tab's title.
-static const CGFloat DPCardRadius = 14, DPButtonRadius = 8, DPCloseInset = 4;
+// Dia's own measures: the page's corners in the sidebar and a tab's in the tab bar, a selected tab's fill and shadow, and its buttons' corners.
+static const CGFloat DPSidebarRadius = 12, DPTabBarRadius = 10, DPButtonRadius = 6, DPSmallRadius = 5, DPArtRadius = 4, DPCloseInset = 4;
+static const CGFloat DPSidebarRow = 40, DPTabBarRow = 32, DPHeadHeight = 56;
 
 static NSColor *DPShade(CGFloat light, CGFloat lightAlpha, CGFloat dark, CGFloat darkAlpha) {
     return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
@@ -66,7 +67,7 @@ static NSColor *DPShade(CGFloat light, CGFloat lightAlpha, CGFloat dark, CGFloat
         _shape.zPosition = -1;
         [self.layer addSublayer:_shape];
     }
-    CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds), radius = floor(DPButtonRadius * height / 28), outer = self.outerRadius ?: radius;
+    CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds), radius = height < 28 ? DPSmallRadius : DPButtonRadius, outer = self.outerRadius ?: radius;
     CGFloat top = self.layer.contentsAreFlipped ? 0 : height, bottom = height - top;
     CGMutablePathRef path = CGPathCreateMutable();
     CGPathMoveToPoint(path, NULL, width / 2, top);
@@ -142,13 +143,16 @@ static NSColor *DPShade(CGFloat light, CGFloat lightAlpha, CGFloat dark, CGFloat
 
 @end
 
-// One line of text that scrolls back and forth when it doesn't fit.
+// One line of text that scrolls back and forth when it doesn't fit. A label only draws what's in view, so it would scroll to blank.
 @interface DPPlayerMarquee : NSView
-@property (nonatomic, strong) NSTextField *label;
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) NSFont *font;
+@property (nonatomic, strong) NSColor *color;
 @property (nonatomic) BOOL scrolls;
 @end
 
 @implementation DPPlayerMarquee {
+    CATextLayer *_line;
     CGFloat _overflow;
 }
 
@@ -156,21 +160,26 @@ static NSColor *DPShade(CGFloat light, CGFloat lightAlpha, CGFloat dark, CGFloat
     if (!(self = [super initWithFrame:frame])) return nil;
     self.wantsLayer = YES;
     self.layer.masksToBounds = YES;
-    self.label = [NSTextField labelWithString:@""];
-    self.label.wantsLayer = YES;
-    self.label.lineBreakMode = NSLineBreakByTruncatingTail;
-    [self addSubview:self.label];
+    _line = [CATextLayer layer];
+    [self.layer addSublayer:_line];
     return self;
 }
 
 - (NSView *)hitTest:(NSPoint)point { return nil; }
+- (BOOL)isAccessibilityElement { return self.text.length > 0; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityStaticTextRole; }
+- (id)accessibilityValue { return self.text; }
+- (void)viewDidChangeEffectiveAppearance { [self refresh]; }
+- (void)viewDidChangeBackingProperties { [self refresh]; }
+- (void)viewDidMoveToWindow { [self refresh]; }
 - (void)setFrameSize:(NSSize)size {
     [super setFrameSize:size];
     [self refresh];
 }
 
 - (void)refresh {
-    CGFloat width = NSWidth(self.bounds), full = ceil(self.label.cell.cellSize.width) + 4;
+    if (!self.font) return;
+    CGFloat width = NSWidth(self.bounds), inset = 2, full = ceil([self.text ?: @"" sizeWithAttributes:@{NSFontAttributeName: self.font}].width) + 2 * inset;
     BOOL scroll = self.scrolls && full > width && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     CGFloat overflow = scroll ? full - width * 0.86 : 0;
     if (scroll && !self.layer.mask) {
@@ -181,11 +190,20 @@ static NSColor *DPShade(CGFloat light, CGFloat lightAlpha, CGFloat dark, CGFloat
         edge.locations = @[ @0, @0.86, @1 ];
         self.layer.mask = edge;
     } else if (!scroll) self.layer.mask = nil;
-    DPWithoutAnimation(^{ self.layer.mask.frame = self.layer.bounds; });
-    self.label.frame = NSMakeRect(0, 0, scroll ? full : width, NSHeight(self.bounds));
-    if (overflow == _overflow && (!scroll || [self.label.layer animationForKey:@"marquee"])) return;
+    DPWithoutAnimation(^{
+        self.layer.mask.frame = self.layer.bounds;
+        self->_line.contentsScale = self.window.backingScaleFactor ?: 2;
+        self->_line.truncationMode = scroll ? kCATruncationNone : kCATruncationEnd;
+        self->_line.frame = CGRectMake(inset, 0, MAX((scroll ? full : width) - 2 * inset, 1), NSHeight(self.bounds));
+        [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+            NSDictionary *style = @{NSFontAttributeName: self.font, NSForegroundColorAttributeName: (id)(self.color ?: NSColor.labelColor).CGColor};
+            NSAttributedString *text = [[NSAttributedString alloc] initWithString:self.text ?: @"" attributes:style];
+            if (![self->_line.string isEqual:text]) self->_line.string = text;
+        }];
+    });
+    if (overflow == _overflow && (!scroll || [_line animationForKey:@"marquee"])) return;
     _overflow = overflow;
-    [self.label.layer removeAnimationForKey:@"marquee"];
+    [_line removeAnimationForKey:@"marquee"];
     if (!scroll) return;
     double travel = overflow / 28, pause = 1.6, total = 2 * (travel + pause);
     CAKeyframeAnimation *move = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
@@ -193,7 +211,7 @@ static NSColor *DPShade(CGFloat light, CGFloat lightAlpha, CGFloat dark, CGFloat
     move.keyTimes = @[ @0, @(pause / total), @((pause + travel) / total), @((2 * pause + travel) / total), @1 ];
     move.duration = total;
     move.repeatCount = HUGE_VALF;
-    [self.label.layer addAnimation:move forKey:@"marquee"];
+    [_line addAnimation:move forKey:@"marquee"];
 }
 
 @end
@@ -232,7 +250,7 @@ static NSColor *DPShade(CGFloat light, CGFloat lightAlpha, CGFloat dark, CGFloat
     DPPlayerProgress *_progress;
     NSMutableArray<CATextLayer *> *_notes;
     NSTimer *_tick;
-    BOOL _hovering;
+    BOOL _hovering, _tabBar;
 }
 
 static NSTextField *DPPlayerLabel(NSFont *font, NSColor *color) {
@@ -243,8 +261,10 @@ static NSTextField *DPPlayerLabel(NSFont *font, NSColor *color) {
     return label;
 }
 
-- (instancetype)initWithFrame:(NSRect)frame {
-    if (!(self = [super initWithFrame:frame])) return nil;
+- (instancetype)initInTabBar:(BOOL)tabBar {
+    if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+    _tabBar = tabBar;
+    CGFloat radius = tabBar ? DPTabBarRadius : DPSidebarRadius;
     self.wantsLayer = YES;
     self.layer.masksToBounds = NO;
     self.shadow = [NSShadow new];
@@ -257,8 +277,7 @@ static NSTextField *DPPlayerLabel(NSFont *font, NSColor *color) {
     _blur.blendingMode = NSVisualEffectBlendingModeWithinWindow;
     _blur.state = NSVisualEffectStateActive;
     _blur.wantsLayer = YES;
-    _blur.layer.cornerRadius = DPCardRadius;
-    _blur.layer.cornerCurve = kCACornerCurveContinuous;
+    _blur.layer.cornerRadius = radius;
     _blur.layer.masksToBounds = YES;
     [self addSubview:_blur];
     _fill = [DPPlayerFill new];
@@ -274,13 +293,13 @@ static NSTextField *DPPlayerLabel(NSFont *font, NSColor *color) {
     _art.imageScaling = NSImageScaleProportionallyUpOrDown;
     _art.wantsLayer = YES;
     _art.layer.masksToBounds = YES;
-    _art.layer.cornerRadius = 5;
+    _art.layer.cornerRadius = DPArtRadius;
     [self addSubview:_art];
     _title = [DPPlayerMarquee new];
-    _title.label.font = [NSFont systemFontOfSize:13];
+    _title.font = [NSFont systemFontOfSize:13];
     _artist = [DPPlayerMarquee new];
-    _artist.label.font = [NSFont systemFontOfSize:11.5];
-    _artist.label.textColor = DPShade(0, 0.5, 1, 0.55);
+    _artist.font = [NSFont systemFontOfSize:11.5];
+    _artist.color = DPShade(0, 0.5, 1, 0.55);
     NSFont *digits = [NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightMedium];
     _elapsed = DPPlayerLabel(digits, DPShade(0, 0.4, 1, 0.45));
     _remaining = DPPlayerLabel(digits, DPShade(0, 0.4, 1, 0.45));
@@ -307,7 +326,7 @@ static NSTextField *DPPlayerLabel(NSFont *font, NSColor *color) {
     _mute = [DPPlayerButton symbol:@"speaker.wave.2.fill" size:12 label:@"Mute" target:self action:@selector(mute:)];
     _pip = [DPPlayerButton symbol:@"pip.enter" size:12 label:@"Picture in Picture" target:self action:@selector(pip:)];
     _close = [DPPlayerButton symbol:@"xmark" size:11 label:@"Pause and Close" target:self action:@selector(close:)];
-    _close.outerRadius = DPCardRadius - DPCloseInset;
+    if (!tabBar) _close.outerRadius = radius - DPCloseInset;
     _open = [DPPlayerButton symbol:@"arrow.up.left.and.arrow.down.right" size:12 label:@"Go to Tab" target:self action:@selector(open:)];
     for (NSView *view in @[ _open, _pip, _close ]) [_head addSubview:view];
     for (NSView *view in @[ _back, _play, _forward, _mute ]) [self addSubview:view];
@@ -326,13 +345,16 @@ static NSTextField *DPPlayerLabel(NSFont *font, NSColor *color) {
 - (BOOL)isFlipped { return YES; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 
-// The view is always as tall as the expanded card, so opening it moves nothing but the card's top edge.
+- (CGFloat)rowHeight { return _tabBar ? DPTabBarRow : DPSidebarRow; }
+- (CGFloat)fullHeight { return self.rowHeight + DPHeadHeight; }
+- (CGFloat)rowTop { return _tabBar ? 0 : DPHeadHeight; }
+
+// The view is always as tall as the expanded card, so opening it moves nothing but the card's edge away from the row.
 - (NSRect)card {
-    CGFloat top = self.expanded ? 0 : DPPlayerExpandedHeight - DPPlayerCollapsedHeight;
-    return NSMakeRect(0, top, NSWidth(self.bounds), DPPlayerExpandedHeight - top);
+    return self.expanded ? NSMakeRect(0, 0, NSWidth(self.bounds), self.fullHeight) : NSMakeRect(0, self.rowTop, NSWidth(self.bounds), self.rowHeight);
 }
 
-// While it's collapsed, the tabs above the card take their own clicks.
+// While it's collapsed, what's under the rest of the view takes its own clicks.
 - (NSView *)hitTest:(NSPoint)point {
     return NSPointInRect([self convertPoint:point fromView:self.superview], self.card) ? [super hitTest:point] : nil;
 }
@@ -408,15 +430,15 @@ static NSTextField *DPPlayerLabel(NSFont *font, NSColor *color) {
     if (changed) [self placeContents];
 }
 
-// Without a position to show, what's left is centered in the space above the row.
-- (CGFloat)headTop { return self.media.duration > 0 ? 5 : 9; }
+// Without a position to show, what's left is centered in the space beside the row.
+- (CGFloat)headTop { return (_tabBar ? DPTabBarRow : 0) + (self.media.duration <= 0 ? 12 : _tabBar ? 1 : 6); }
 
 - (void)placeCard:(BOOL)animated {
     NSRect card = self.card;
     (animated ? _blur.animator : _blur).frame = card;
     (animated ? _fill.animator : _fill).frame = NSMakeRect(0, 0, NSWidth(card), NSHeight(card));
     // The artwork rides up next to the title, and the open button takes its place in the row.
-    NSRect art = self.expanded ? NSMakeRect(8, self.headTop + 2, 28, 28) : NSMakeRect(9, DPPlayerExpandedHeight - DPPlayerCollapsedHeight + 9, 22, 22);
+    NSRect art = self.expanded ? NSMakeRect(8, self.headTop + 2, 28, 28) : NSMakeRect(9, self.rowTop + (self.rowHeight - 22) / 2, 22, 22);
     (animated ? _art.animator : _art).frame = art;
     (animated ? _air.animator : _air).frame = NSMakeRect(NSMaxX(art) - 5, NSMinY(art) + 2, 1, 1);
     if (!animated) {
@@ -437,21 +459,21 @@ static NSTextField *DPPlayerLabel(NSFont *font, NSColor *color) {
     _head.frame = self.bounds;
 
     // The row, spread evenly between the artwork and the edge.
-    CGFloat top = DPPlayerExpandedHeight - DPPlayerCollapsedHeight, side = 28, start = 38;
-    _open.frame = NSMakeRect(6, top + 6, side, side);
+    CGFloat side = 28, start = 38, top = self.rowTop + (self.rowHeight - side) / 2;
+    _open.frame = NSMakeRect(6, top, side, side);
     NSArray<NSView *> *row = _mute.hidden ? @[ _back, _play, _forward ] : @[ _back, _play, _forward, _mute ];
     CGFloat slot = (width - start - 4) / row.count;
-    for (NSUInteger i = 0; i < row.count; i++) row[i].frame = NSMakeRect(start + slot * i + (slot - side) / 2, top + 6, side, side);
+    for (NSUInteger i = 0; i < row.count; i++) row[i].frame = NSMakeRect(start + slot * i + (slot - side) / 2, top, side, side);
 
     BOOL timed = self.media.duration > 0, two = self.media.artist.length > 0;
-    CGFloat y = self.headTop, small = 23, right = width - DPCloseInset - small;
-    _close.frame = NSMakeRect(right, DPCloseInset, small, small);
-    if (!_pip.hidden) _pip.frame = NSMakeRect(right -= small + 1, DPCloseInset, small, small);
+    CGFloat y = self.headTop, small = 22, right = width - DPCloseInset - small, corner = (_tabBar ? DPTabBarRow : 0) + (_tabBar ? 2 : DPCloseInset);
+    _close.frame = NSMakeRect(right, corner, small, small);
+    if (!_pip.hidden) _pip.frame = NSMakeRect(right -= small + 1, corner, small, small);
     CGFloat text = 42, textWidth = MAX(right - text - 4, 20);
     _title.frame = NSMakeRect(text, two ? y : y + 7, textWidth, 17);
     _artist.frame = NSMakeRect(text, y + 15, textWidth, 15);
 
-    CGFloat bar = 34, elapsed = self.media.duration >= 3600 ? 42 : 30, remaining = elapsed + 6;
+    CGFloat bar = y + 35, elapsed = self.media.duration >= 3600 ? 42 : 30, remaining = elapsed + 6;
     _elapsed.frame = NSMakeRect(9, bar, elapsed, 13);
     _progress.frame = NSMakeRect(12 + elapsed, bar, MAX(width - 24 - elapsed - remaining, 10), 13);
     _remaining.frame = NSMakeRect(width - 9 - remaining, bar, remaining, 13);
@@ -508,8 +530,8 @@ static NSString *DPClock(double seconds) {
     if (!media) return [self syncNotes];
     NSImage *art = media.artwork ?: media.icon ?: [NSImage imageWithSystemSymbolName:@"music.note" accessibilityDescription:nil];
     if (_art.image != art) _art.image = art;
-    _title.label.stringValue = media.title ?: media.sourceName ?: @"";
-    _artist.label.stringValue = media.artist ?: @"";
+    _title.text = media.title ?: media.sourceName ?: @"";
+    _artist.text = media.artist ?: @"";
     for (DPPlayerMarquee *line in @[ _title, _artist ]) {
         line.scrolls = !_head.hidden;
         [line refresh];
@@ -521,6 +543,8 @@ static NSString *DPClock(double seconds) {
     BOOL muted = media.muted;
     [_mute setSymbol:muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill" size:12 label:muted ? @"Unmute" : @"Mute"];
     _pip.hidden = !media.canPictureInPicture;
+    BOOL inside = media.inPictureInPicture;
+    [_pip setSymbol:inside ? @"pip.exit" : @"pip.enter" size:12 label:inside ? @"Close Picture in Picture" : @"Picture in Picture"];
     [_open setSymbol:@"arrow.up.left.and.arrow.down.right" size:12 label:media.revealTitle];
     _progress.seekable = media.canSeek;
     [self updateProgress];
@@ -586,7 +610,7 @@ static NSColor *DPNoteColor(void) { return DPShade(0, 0.5, 1, 0.7); }
 - (void)play:(id)sender { [self.media playPause]; }
 - (void)forward:(id)sender { [self.media skipForward]; }
 - (void)mute:(id)sender { [self.media toggleMute]; }
-- (void)pip:(id)sender { [self.media pictureInPicture]; }
+- (void)pip:(id)sender { [self.media togglePictureInPicture]; }
 
 - (void)open:(id)sender { [self.media reveal]; }
 

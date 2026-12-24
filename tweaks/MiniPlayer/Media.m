@@ -30,7 +30,7 @@
 - (void)skipForward {}
 - (void)seekTo:(double)seconds {}
 - (void)toggleMute {}
-- (void)pictureInPicture {}
+- (void)togglePictureInPicture {}
 - (void)reveal {}
 - (BOOL)shownIn:(NSWindow *)window { return NO; }
 

@@ -15,6 +15,10 @@ enum { DPAudioAndVideo = 2, DPVideoOnly = 3 };
 
 static NSMapTable<id, DPTabMedia *> *DPPageMedia;
 
+// Null when the page has no video of its own to ask, such as one inside a frame.
+#define DP_PICTURE "(document.pictureInPictureElement || (window.documentPictureInPicture && documentPictureInPicture.window) ? true : document.querySelector('video') ? false : null)"
+static NSString *const DPPictureScript = @DP_PICTURE;
+
 static BOOL DPSessionDo(id page, NSString *selector) {
     id session = DPValueForKey(page, @"mediaSession");
     SEL sel = NSSelectorFromString(selector);
@@ -72,7 +76,26 @@ static BOOL DPSameText(id a, id b) { return a == b || [a isEqual:b]; }
     return [types isKindOfClass:NSIndexSet.class] && ([types containsIndex:DPAudioAndVideo] || [types containsIndex:DPVideoOnly]);
 }
 
-- (void)pictureInPicture { DPSessionDo(self.page, @"requestPictureInPicture:"); }
+// Dia opens this on its own when you leave a playing video, so the page is asked first and the button closes it too.
+- (void)togglePictureInPicture {
+    SEL sel = NSSelectorFromString(@"executeJavascript:reason:completion:");
+    if (![self.page respondsToSelector:sel]) return;
+    BOOL assumed = self.inPictureInPicture;
+    __weak DPTabMedia *weak = self;
+    ((void (*)(id, SEL, NSString *, NSString *, void (^)(NSString *, BOOL)))objc_msgSend)(self.page, sel, DPPictureScript, @"Mini Player", ^(NSString *result, BOOL ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL inside = ok && [result isEqual:@"true"] ? YES : ok && [result isEqual:@"false"] ? NO : assumed;
+            id session = DPValueForKey(weak.page, @"mediaSession");
+            NSError *error = nil;
+            SEL leave = NSSelectorFromString(@"exitPictureInPicture:error:");  // NO keeps it playing.
+            BOOL done;
+            if (!inside) done = DPSessionDo(weak.page, @"requestPictureInPicture:");
+            else done = [session respondsToSelector:leave] && ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(session, leave, NO, &error);
+            weak.inPictureInPicture = done ? !inside : inside;
+            DPMediaChanged();
+        });
+    });
+}
 
 - (BOOL)shownIn:(NSWindow *)window {
     NSView *view = DPPageView(self.page);
@@ -134,10 +157,12 @@ static NSString *DPText(id value) { return [value isKindOfClass:NSString.class] 
 static void DPTakeMetadata(DPTabMedia *media, NSDictionary *metadata) {
     NSString *title = DPText(metadata[@"title"]) ?: DPText(DPValueForKey(media.page, @"title")), *artist = DPText(metadata[@"artist"]);
     BOOL silenced = [metadata[@"muted"] isKindOfClass:NSNumber.class] ? [metadata[@"muted"] boolValue] : media.silenced;
-    BOOL changed = silenced != media.silenced || !DPSameText(title, media.title) || !DPSameText(artist, media.artist);
+    BOOL inside = [metadata[@"pip"] isKindOfClass:NSNumber.class] ? [metadata[@"pip"] boolValue] : media.inPictureInPicture;
+    BOOL changed = silenced != media.silenced || inside != media.inPictureInPicture || !DPSameText(title, media.title) || !DPSameText(artist, media.artist);
     media.title = title;
     media.artist = artist;
     media.silenced = silenced;
+    media.inPictureInPicture = inside;
     DPLoadArtwork(media, DPText(metadata[@"artwork"]));
     if (changed) DPMediaChanged();
 }
@@ -151,14 +176,14 @@ void DPRefreshTabMedia(DPMedia *any) {
     NSImage *icon = DPValueForKey(page, @"favicon");
     if ([icon isKindOfClass:NSImage.class]) media.icon = icon;
     if (![page respondsToSelector:sel]) return;
-    static NSString *const script =
+    NSString *const script =
         @"(() => { const m = navigator.mediaSession && navigator.mediaSession.metadata;"
         @" const on = [...document.querySelectorAll('audio, video')].filter(e => !e.paused);"
-        @" const muted = on.length ? on.every(e => e.muted) : null; if (!m) return { muted };"
+        @" const muted = on.length ? on.every(e => e.muted) : null, pip = " DP_PICTURE "; if (!m) return { muted, pip };"
         @" const size = a => parseInt((a.sizes || '').split('x')[0]) || 0;"
         @" const art = [...(m.artwork || [])].sort((a, b) => size(a) - size(b));"
         @" const pick = art.find(a => size(a) >= 96) || art[art.length - 1];"
-        @" return { muted, title: String(m.title || '').slice(0, 300), artist: String(m.artist || '').slice(0, 300), artwork: pick ? String(pick.src).slice(0, 200000) : null }; })()";
+        @" return { muted, pip, title: String(m.title || '').slice(0, 300), artist: String(m.artist || '').slice(0, 300), artwork: pick ? String(pick.src).slice(0, 200000) : null }; })()";
     __weak DPTabMedia *weak = media;
     ((void (*)(id, SEL, NSString *, NSString *, void (^)(NSString *, BOOL)))objc_msgSend)(page, sel, script, @"Mini Player", ^(NSString *result, BOOL ok) {
         id value = ok && [result isKindOfClass:NSString.class] ? [NSJSONSerialization JSONObjectWithData:[result dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL] : nil;
